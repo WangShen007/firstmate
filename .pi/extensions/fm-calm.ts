@@ -1,6 +1,6 @@
 // Firstmate's home-persistent Pi transcript presentation toggle.
 //
-// Verified against Pi 0.81.1 and 0.82.0, which expose built-in ToolDefinitions, per-slot
+// Verified against Pi 0.81.1, 0.82.0, and 0.84.3, which expose built-in ToolDefinitions, per-slot
 // renderers, renderShell: "self", session_start replacement reasons, agent_start and
 // agent_settled, ExtensionUIContext.setToolsExpanded(), setWorkingVisible(), setWidget()
 // with a disposable component factory, and setHiddenThinkingLabel().
@@ -36,6 +36,7 @@ import type {
   ToolInfo,
   ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
+import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -314,8 +315,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   // Each wrapBuiltIn() call below has its own concrete TParams/TDetails/TState; the
-  // array holding all seven has no single sound instantiation, so it is typed the same
-  // way Pi's own ToolDefinition consumers erase this (any, any, any).
+  // array holding the built-ins has no single sound instantiation, so it is typed the
+  // same way Pi's own ToolDefinition consumers erase this (any, any, any).
   const wrappedBuiltIns: ToolDefinition<any, any, any>[] = [
     wrapBuiltIn(createReadToolDefinition),
     wrapBuiltIn(createBashToolDefinition),
@@ -326,9 +327,21 @@ export default function (pi: ExtensionAPI) {
     wrapBuiltIn(createLsToolDefinition),
   ];
 
+  // Pi 0.84.3 adds the optional native PowerShell tool. Keep this feature-probed and
+  // platform-gated instead of statically importing the new export: older Pi releases
+  // must still load this extension, and non-Windows Pi cannot execute that tool.
+  const optionalPowerShellFactory = (
+    PiCodingAgent as unknown as {
+      createPowerShellToolDefinition?: DefinitionFactory<any, any, any>;
+    }
+  ).createPowerShellToolDefinition;
+  if (process.platform === "win32" && optionalPowerShellFactory) {
+    wrappedBuiltIns.push(wrapBuiltIn(optionalPowerShellFactory));
+  }
+
   // True once this extension has handled built-in registration for its lifetime:
-  // either all seven synchronously at load, or only the uncontested subset during
-  // first activation.
+  // either all supported wrappers synchronously at load, or only the uncontested
+  // subset during first activation.
   let builtInsRegistered = false;
 
   // Gate on Calm already being on at load time. This must stay synchronous and
@@ -340,7 +353,7 @@ export default function (pi: ExtensionAPI) {
     builtInsRegistered = true;
   }
 
-  // Which of the 7 built-ins are currently owned by a different, non-builtin
+  // Which controlled built-ins are currently owned by a different, non-builtin
   // extension. Only safe to call once every extension has finished loading (see file
   // header); never call this during the factory's own synchronous execution above.
   function contestedBuiltIns(): ToolDefinition<any, any, any>[] {

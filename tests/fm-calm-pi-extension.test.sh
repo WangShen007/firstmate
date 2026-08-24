@@ -17,7 +17,7 @@ PI_OPERATIONAL_INPUT="$ROOT/.pi/extensions/lib/fm-operational-input.ts"
 PI_PACKAGE_DIR=${FM_PI_PACKAGE_DIR:-"$(npm root -g 2>/dev/null)/@earendil-works/pi-coding-agent"}
 TMUX_SOCKET="fm-calm-$$"
 TMUX_SESSION="fm-calm-e2e"
-# Verified against Pi 0.81.1 and 0.82.0 (docs/calm-mode-feasibility.md). This is
+# Verified against Pi 0.81.1, 0.82.0, and 0.84.3 (docs/calm-mode-feasibility.md). This is
 # known-good evidence, not a support ceiling: the fixtures below run against whatever
 # Pi is actually installed, and record_pi_version_evidence never rejects a newer
 # version. The tracked presentation adapters probe the exact API they patch (see
@@ -189,12 +189,12 @@ test_pi_compat_no_upper_bound() {
   local version
   for version in 0.83.0 0.90.0 1.0.0 2.3.4 0.82.1 10.20.30; do
     record_pi_version_evidence "$version" "synthetic newer Pi" \
-      || fail "record_pi_version_evidence rejected Pi $version solely for being newer than 0.82.0"
+      || fail "record_pi_version_evidence rejected Pi $version solely for being newer than the verified baseline"
   done
   if (record_pi_version_evidence "" "malformed Pi version probe") 2>/dev/null; then
     fail "record_pi_version_evidence accepted a missing/malformed Pi version"
   fi
-  pass "Pi calm compatibility evidence never rejects a Pi version for being newer than 0.82.0, and still fails closed on a missing or malformed version"
+  pass "Pi calm compatibility evidence never rejects a Pi version for being newer than the verified baseline, and still fails closed on a missing or malformed version"
 }
 
 test_pi_compat_degraded_adapter() {
@@ -388,6 +388,7 @@ test_builtin_gate_load_time() {
     EXT="$fixture/project/.pi/extensions/fm-calm.ts" \
     HOME_OFF="$fixture/home-off" \
     HOME_ON="$fixture/home-on" \
+    PI_PACKAGE_DIR="$PI_PACKAGE_DIR" \
     node --input-type=module) >"$output_file" 2>&1 <<'JS'
 import { pathToFileURL } from "node:url";
 
@@ -430,6 +431,11 @@ const extensionOn = await import(`${pathToFileURL(process.env.EXT).href}?gate-on
 extensionOn.default(onRun.pi);
 const names = onRun.tools.map((t) => t.name).sort();
 const expected = ["bash", "edit", "find", "grep", "ls", "read", "write"];
+const piPackage = await import(`${pathToFileURL(`${process.env.PI_PACKAGE_DIR}/dist/index.js`).href}`);
+if (process.platform === "win32" && typeof piPackage.createPowerShellToolDefinition === "function") {
+  expected.push("powershell");
+}
+expected.sort();
 if (JSON.stringify(names) !== JSON.stringify(expected)) {
   throw new Error(`Calm registered ${JSON.stringify(names)} synchronously at load with config/calm=on, expected ${JSON.stringify(expected)}`);
 }
@@ -438,7 +444,84 @@ JS
   out=$(cat "$output_file")
   [ "$status" -eq 0 ] || fail "Pi calm gate-at-load-time path failed: $out"
   [ -z "$out" ] || fail "Pi calm gate-at-load-time test printed output: $out"
-  pass "Calm registers none of its 7 built-in tool wrappers at load while config/calm is off, and all 7 synchronously at load while config/calm is on"
+  pass "Calm registers none of its controlled built-in wrappers at load while config/calm is off, and all supported wrappers synchronously at load while config/calm is on"
+}
+
+test_optional_powershell_wrapper() {
+  local fixture out status
+  if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    echo "skip: node or npm not found for Pi optional PowerShell wrapper test"
+    return 0
+  fi
+  if [ ! -f "$PI_PACKAGE_DIR/package.json" ]; then
+    echo "skip: installed @earendil-works/pi-coding-agent package not found"
+    return 0
+  fi
+  if ! node --input-type=module - "$PI_PACKAGE_DIR" <<'JS' >/dev/null 2>&1
+import { pathToFileURL } from "node:url";
+const packageDir = process.argv[2];
+const piPackage = await import(pathToFileURL(`${packageDir}/dist/index.js`).href);
+if (typeof piPackage.createPowerShellToolDefinition !== "function") process.exit(1);
+JS
+  then
+    echo "skip: installed Pi does not expose the optional PowerShell tool"
+    return 0
+  fi
+
+  fixture="$TMP_ROOT/optional-powershell"
+  mkdir -p \
+    "$fixture/project/.pi/extensions/lib" \
+    "$fixture/project/node_modules/@earendil-works" \
+    "$fixture/home/config"
+  cp "$EXT" "$fixture/project/.pi/extensions/fm-calm.ts"
+  cp "$ASSISTANT_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-assistant-layout.ts"
+  cp "$OPERATIONAL_USER_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-operational-user-layout.ts"
+  cp "$VISIBILITY" "$fixture/project/.pi/extensions/lib/fm-calm-visibility.ts"
+  cp "$WORKING_SHIP" "$fixture/project/.pi/extensions/lib/fm-calm-working-ship.ts"
+  cp "$PI_OPERATIONAL_INPUT" "$fixture/project/.pi/extensions/lib/fm-operational-input.ts"
+  ln -s "$PI_PACKAGE_DIR" "$fixture/project/node_modules/@earendil-works/pi-coding-agent"
+  ln -s "$PI_PACKAGE_DIR/node_modules/@earendil-works/pi-tui" "$fixture/project/node_modules/@earendil-works/pi-tui"
+  ln -s "$PI_PACKAGE_DIR/node_modules/typebox" "$fixture/project/node_modules/typebox"
+  printf '%s\n' '{"type":"module"}' >"$fixture/project/package.json"
+  printf '%s\n' on >"$fixture/home/config/calm"
+
+  out=$(cd "$fixture/project" && \
+    EXT="$fixture/project/.pi/extensions/fm-calm.ts" \
+    FM_HOME="$fixture/home" \
+    node --input-type=module 2>&1 <<'JS'
+import { pathToFileURL } from "node:url";
+
+// Pi only exposes native PowerShell on Windows. Simulate that platform in this
+// isolated capability fixture so the real 0.84.3 export is exercised on CI hosts
+// that do not run Windows.
+Object.defineProperty(process, "platform", { value: "win32" });
+const tools = [];
+const handlers = new Map();
+const pi = {
+  events: { emit() {}, on() {} },
+  on(event, handler) { handlers.set(event, handler); },
+  registerCommand() {},
+  registerEntryRenderer() {},
+  registerTool(tool) { tools.push(tool); },
+  getAllTools() { return tools.map((tool) => ({ name: tool.name, sourceInfo: { source: "extension", path: "self" } })); },
+};
+const extension = await import(`${pathToFileURL(process.env.EXT).href}?powershell=${Date.now()}`);
+extension.default(pi);
+const names = tools.map((tool) => tool.name).sort();
+const expected = ["bash", "edit", "find", "grep", "ls", "powershell", "read", "write"];
+if (JSON.stringify(names) !== JSON.stringify(expected)) {
+  throw new Error(`optional PowerShell wrapper was not registered: ${JSON.stringify(names)}`);
+}
+const powershell = tools.find((tool) => tool.name === "powershell");
+if (!powershell || powershell.renderShell !== "self" || typeof powershell.renderCall !== "function" || typeof powershell.renderResult !== "function") {
+  throw new Error("optional PowerShell wrapper did not preserve both Pi render slots");
+}
+JS
+)
+  status=$?
+  [ "$status" -eq 0 ] || fail "Pi optional PowerShell wrapper failed: $out"
+  [ -z "$out" ] || fail "Pi optional PowerShell wrapper printed output: $out"
+  pass "Pi's optional native PowerShell export is feature-probed and Calm wraps it only on the supported Windows platform"
 }
 
 test_calm_activation_collision_and_regression_bound() {
@@ -786,6 +869,10 @@ await calmCommand.handler("", { ui: earlyActivationUi });
 
 const names = tools.map((tool) => tool.name);
 const expectedNames = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+const piPackage = await import("@earendil-works/pi-coding-agent");
+if (process.platform === "win32" && typeof piPackage.createPowerShellToolDefinition === "function") {
+  expectedNames.push("powershell");
+}
 if (JSON.stringify(names) !== JSON.stringify(expectedNames)) {
   throw new Error(`unexpected wrapped built-ins: ${names.join(",")}`);
 }
@@ -1584,9 +1671,11 @@ for (const persisted of ["on\n", "max\n", "max"]) {
   ui.setHiddenThinkingLabel(undefined);
   requireVisible("midTurn", "MIDTURN_WORKING_NOTE", "scrambled live state");
   calm = await loadCalmExtension();
-  if (calm.registeredTools.length !== 7) {
+  const piPackage = await import("@earendil-works/pi-coding-agent");
+  const expectedBuiltInCount = 7 + (process.platform === "win32" && typeof piPackage.createPowerShellToolDefinition === "function" ? 1 : 0);
+  if (calm.registeredTools.length !== expectedBuiltInCount) {
     throw new Error(
-      `a session restored from ${JSON.stringify(persisted)} claimed ${calm.registeredTools.length} built-in tools instead of 7`,
+      `a session restored from ${JSON.stringify(persisted)} claimed ${calm.registeredTools.length} built-in tools instead of ${expectedBuiltInCount}`,
     );
   }
   for (const reason of ["startup", "resume", "new", "fork", "reload"]) {
@@ -1817,7 +1906,16 @@ TS
       fail "Pi follow-up $label case did not process the monitoring notification"
     fi
 
-    pane=$(tmux -L "$TMUX_SOCKET" capture-pane -p -t "$TMUX_SESSION" -S - 2>/dev/null || true)
+    i=0
+    while [ "$i" -lt 240 ]; do
+      pane=$(tmux -L "$TMUX_SOCKET" capture-pane -p -t "$TMUX_SESSION" -S - 2>/dev/null || true)
+      if printf '%s\n' "$pane" | grep -Fq "CAPTAIN_ANSWER_$label" \
+        && printf '%s\n' "$pane" | grep -Fq "MONITOR_HANDLED_${label}_ONE"; then
+        break
+      fi
+      sleep 0.05
+      i=$((i + 1))
+    done
     [ "$(printf '%s\n' "$pane" | grep -Fc "CAPTAIN_ANSWER_$label" || true)" -eq 1 ] \
       || fail "Pi follow-up $label case rendered a duplicate captain answer"
     assert_contains "$pane" "CAPTAIN_PROMPT_$label" "Pi follow-up $label case hid the genuine captain prompt"
@@ -3080,7 +3178,7 @@ JS
 }
 
 test_interactive_terminal_e2e() {
-  local project config home session_file export_file export_dom default_snapshot expanded_snapshot hidden_snapshot active_before_snapshot active_hidden_snapshot export_snapshot export_settled_snapshot restored_snapshot working_snapshot working_response_snapshot restarted_snapshot resumed_restored_snapshot hash_before hash_after now version chrome chrome_pid chrome_wait active_wait active_screen_wait boat_frame_one boat_frame_two boat_resized_snapshot boat_focus_snapshot boat_cleared_snapshot boat_hull_line boat_sail_line boat_column_one boat_column_two boat_line boat_color_snapshot boat_color_line boat_water_snapshot boat_water_line boat_water_first boat_water_changed boat_narrow_snapshot boat_narrow_sails boat_freeze_snapshot boat_resume_snapshot boat_freeze_column boat_freeze_sail boat_resume_column boat_resume_sail
+  local project config home session_file export_file export_dom default_snapshot expanded_snapshot hidden_snapshot active_before_snapshot active_hidden_snapshot export_snapshot export_settled_snapshot restored_snapshot working_snapshot working_response_snapshot restarted_snapshot resumed_restored_snapshot hash_before hash_after now version chrome chrome_pid chrome_wait active_wait active_screen_wait boat_frame_one boat_frame_two boat_resized_snapshot boat_focus_snapshot boat_cleared_snapshot boat_hull_line boat_sail_line boat_column_one boat_column_two boat_color_snapshot boat_color_line boat_water_snapshot boat_water_line boat_water_first boat_water_changed boat_narrow_snapshot boat_narrow_sails boat_freeze_snapshot boat_resume_snapshot boat_freeze_column boat_freeze_sail boat_resume_column boat_resume_sail
   if ! command -v pi >/dev/null 2>&1 || ! command -v tmux >/dev/null 2>&1; then
     echo "skip: pi or tmux not found for Pi calm interactive E2E"
     return 0
@@ -3737,10 +3835,12 @@ JS
   # Exactly one wave row means the sprite reflowed rather than wrapping onto extra rows.
   [ "$(grep -c -F '\__/' "$boat_resized_snapshot")" -eq 1 ] \
     || fail "the working ship wrapped onto more than one water row after the resize"
-  while IFS= read -r boat_line; do
-    [ "${#boat_line}" -le 100 ] \
-      || fail "a rendered line was ${#boat_line} cells after resizing to 100 columns"
-  done <"$boat_resized_snapshot"
+  # The regular Pi screen also contains Pi-owned status and notification rows;
+  # their retained text is outside this widget's rendering contract and can be
+  # wider than a newly resized pane. Assert the two sprite rows directly instead.
+  boat_sail_line=$(grep -E '<\||\|>' "$boat_resized_snapshot" | tail -1)
+  [ "${#boat_sail_line}" -le 100 ] \
+    || fail "the working-ship sail row was ${#boat_sail_line} cells after resizing to 100 columns"
   boat_column_one=$(awk 'index($0,"\\__/"){print index($0,"\\__/"); exit}' "$boat_resized_snapshot")
   [ "$boat_column_one" -le 97 ] \
     || fail "the working ship hull started at column $boat_column_one and cannot fit in 100 columns"
@@ -3960,6 +4060,7 @@ test_pi_compat_no_upper_bound
 test_pi_compat_degraded_adapter
 test_pi_compat_missing_adapter_exports
 test_builtin_gate_load_time
+test_optional_powershell_wrapper
 test_calm_activation_collision_and_regression_bound
 test_rendering_and_session_lifecycle
 test_calm_mid_turn_working_notes
