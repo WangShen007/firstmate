@@ -483,6 +483,7 @@ JS
     "$fixture/home-enabled/config" \
     "$fixture/home-late/config" \
     "$fixture/home-cross-cwd/config" \
+    "$fixture/sessions" \
     "$fixture/agent-disabled" \
     "$fixture/agent-enabled" \
     "$fixture/agent-late" \
@@ -512,6 +513,7 @@ JS
     FIXTURE="$fixture" \
     PI_PACKAGE_DIR="$PI_PACKAGE_DIR" \
     node --input-type=module 2>&1 <<'JS'
+import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -531,14 +533,60 @@ Object.defineProperty(process, "platform", { value: "win32" });
 const extension = await import(`${pathToFileURL(process.env.EXT).href}?powershell=${Date.now()}`);
 
 function enablePowerShellAfterLoad(pi) {
-  pi.on("session_start", () => {
+  pi.on("turn_start", () => {
     pi.setActiveTools([...new Set([...pi.getActiveTools(), "powershell"])]);
   });
 }
 
-async function exercise(label, { defaultEnabled, enableAfterLoad = false, crossCwd = false }) {
-  const launchProject = resolve(process.env.FIXTURE, "project");
-  const project = crossCwd ? resolve(process.env.FIXTURE, "resume-project") : launchProject;
+const launchProject = resolve(process.env.FIXTURE, "project");
+
+function normalizeCalmSource(resourceLoader, label) {
+  const loaded = resourceLoader
+    .getExtensions()
+    .extensions.find((candidate) => candidate.path === "<inline:fm-calm>");
+  if (!loaded) throw new Error(`${label} did not load Calm`);
+  Object.assign(loaded.sourceInfo, { source: "local", path: process.env.EXT });
+}
+
+function createPowerShellRow(label, stage, definition, cwd) {
+  if (!definition) throw new Error(`${label} lacked the native PowerShell definition after ${stage}`);
+  const row = new ToolExecutionComponent(
+    "powershell",
+    `${label}-${stage}`,
+    { command: "Write-Output calm" },
+    { showImages: false },
+    definition,
+    { requestRender() {} },
+    cwd,
+  );
+  row.markExecutionStarted();
+  row.setArgsComplete();
+  row.updateResult({
+    content: [{ type: "text", text: "CALM_POWERSHELL_RESULT" }],
+    details: {},
+    isError: false,
+  });
+  return row;
+}
+
+function assertPowerShellState(session, label, stage, expectedActive, expectedWrapped, cwd) {
+  const active = session.getActiveToolNames().includes("powershell");
+  if (active !== expectedActive) {
+    throw new Error(`${label} PowerShell was ${active ? "enabled" : "disabled"} after ${stage}`);
+  }
+  const source = session.getAllTools().find((tool) => tool.name === "powershell")?.sourceInfo.source;
+  if ((source !== "builtin") !== expectedWrapped) {
+    throw new Error(`${label} PowerShell had unexpected ${source} ownership after ${stage}`);
+  }
+  const row = createPowerShellRow(label, stage, session.getToolDefinition("powershell"), cwd);
+  const rendered = row.render(100);
+  if (expectedWrapped ? rendered.length !== 0 : rendered.length === 0) {
+    throw new Error(`${label} PowerShell rendered ${rendered.length} rows after ${stage}`);
+  }
+}
+
+async function exerciseLoad(label, { defaultEnabled, enableAfterLoad = false }) {
+  const project = launchProject;
   const agentDir = resolve(process.env.FIXTURE, `agent-${label}`);
   process.env.FM_HOME = resolve(process.env.FIXTURE, `home-${label}`);
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -562,14 +610,7 @@ async function exercise(label, { defaultEnabled, enableAfterLoad = false, crossC
   if (resourceLoader.getExtensions().errors.length > 0) {
     throw new Error(JSON.stringify(resourceLoader.getExtensions().errors));
   }
-  function normalizeCalmSource() {
-    const loaded = resourceLoader
-      .getExtensions()
-      .extensions.find((candidate) => candidate.path === "<inline:fm-calm>");
-    if (!loaded) throw new Error(`${label} did not load Calm`);
-    Object.assign(loaded.sourceInfo, { source: "local", path: process.env.EXT });
-  }
-  normalizeCalmSource();
+  normalizeCalmSource(resourceLoader, label);
   const modelRuntime = await piPackage.ModelRuntime.create({
     modelsPath: null,
     refreshOnCreate: false,
@@ -581,72 +622,151 @@ async function exercise(label, { defaultEnabled, enableAfterLoad = false, crossC
     resourceLoader,
     sessionManager: piPackage.SessionManager.inMemory(project),
     modelRuntime,
-    sessionStartEvent: crossCwd
-      ? { type: "session_start", reason: "resume", previousSessionFile: "cross-project-session.jsonl" }
-      : undefined,
   });
 
-  function assertPowerShellState(stage, expectedActive, expectedWrapped) {
-    const active = session.getActiveToolNames().includes("powershell");
-    if (active !== expectedActive) {
-      throw new Error(`${label} PowerShell was ${active ? "enabled" : "disabled"} after ${stage}`);
-    }
-    const source = session.getAllTools().find((tool) => tool.name === "powershell")?.sourceInfo.source;
-    if ((source !== "builtin") !== expectedWrapped) {
-      throw new Error(`${label} PowerShell had unexpected ${source} ownership after ${stage}`);
-    }
-    const powershell = session.getToolDefinition("powershell");
-    if (!powershell) throw new Error(`${label} lacked the native PowerShell definition after ${stage}`);
-    const row = new ToolExecutionComponent(
-      "powershell",
-      `${label}-${stage}`,
-      { command: "Write-Output calm" },
-      { showImages: false },
-      powershell,
-      { requestRender() {} },
-      project,
-    );
-    row.markExecutionStarted();
-    row.setArgsComplete();
-    row.updateResult({
-      content: [{ type: "text", text: "CALM_POWERSHELL_RESULT" }],
-      details: {},
-      isError: false,
-    });
-    const rendered = row.render(100);
-    if (expectedWrapped ? rendered.length !== 0 : rendered.length === 0) {
-      throw new Error(`${label} PowerShell rendered ${rendered.length} rows after ${stage}`);
-    }
-  }
-
-  assertPowerShellState("registry construction", defaultEnabled, false);
+  assertPowerShellState(session, label, "registry construction", defaultEnabled, false, project);
   const extensionErrors = [];
   await session.bindExtensions({ onError: (error) => extensionErrors.push(error) });
   if (extensionErrors.length > 0) throw new Error(JSON.stringify(extensionErrors));
+  assertPowerShellState(session, label, "session load", defaultEnabled, true, project);
+  if (enableAfterLoad) {
+    await session.extensionRunner.emit({
+      type: "turn_start",
+      turnIndex: 0,
+      timestamp: Date.now(),
+    });
+  }
   const enabled = defaultEnabled || enableAfterLoad;
-  assertPowerShellState("session load", enabled, enabled);
+  assertPowerShellState(session, label, "late activation", enabled, true, project);
   let checkedReloadBoundary = false;
   await session.reload({
     beforeSessionStart: () => {
-      normalizeCalmSource();
-      assertPowerShellState("reload registry construction", enabled, enabled);
+      normalizeCalmSource(resourceLoader, label);
+      assertPowerShellState(
+        session,
+        label,
+        "reload registry construction",
+        enabled,
+        enabled,
+        project,
+      );
       checkedReloadBoundary = true;
     },
   });
   if (!checkedReloadBoundary) throw new Error(`${label} reload skipped its pre-session boundary`);
-  assertPowerShellState("reload", enabled, enabled);
+  assertPowerShellState(session, label, "reload", enabled, true, project);
 }
 
-await exercise("disabled", { defaultEnabled: false });
-await exercise("enabled", { defaultEnabled: true });
-await exercise("late", { defaultEnabled: false, enableAfterLoad: true });
-await exercise("cross-cwd", { defaultEnabled: true, crossCwd: true });
+async function exerciseCrossCwdReplacement() {
+  const label = "cross-cwd";
+  const targetProject = resolve(process.env.FIXTURE, "resume-project");
+  const agentDir = resolve(process.env.FIXTURE, "agent-cross-cwd");
+  const targetFile = resolve(process.env.FIXTURE, "sessions/cross-cwd.jsonl");
+  process.env.FM_HOME = resolve(process.env.FIXTURE, "home-cross-cwd");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  writeFileSync(
+    targetFile,
+    `${JSON.stringify({
+      type: "session",
+      version: piPackage.CURRENT_SESSION_VERSION,
+      id: "cross-cwd-powershell",
+      timestamp: new Date().toISOString(),
+      cwd: targetProject,
+    })}\n`,
+  );
+
+  const modelRuntime = await piPackage.ModelRuntime.create({
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  const createRuntime = async ({ cwd, agentDir: runtimeAgentDir, sessionManager, sessionStartEvent }) => {
+    const settingsManager = piPackage.SettingsManager.create(cwd, runtimeAgentDir);
+    const resourceLoader = new piPackage.DefaultResourceLoader({
+      cwd,
+      agentDir: runtimeAgentDir,
+      settingsManager,
+      extensionFactories: [{ name: "fm-calm", factory: extension.default }],
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await resourceLoader.reload();
+    if (resourceLoader.getExtensions().errors.length > 0) {
+      throw new Error(JSON.stringify(resourceLoader.getExtensions().errors));
+    }
+    normalizeCalmSource(resourceLoader, label);
+    const created = await piPackage.createAgentSession({
+      cwd,
+      agentDir: runtimeAgentDir,
+      settingsManager,
+      resourceLoader,
+      sessionManager,
+      modelRuntime,
+      sessionStartEvent,
+    });
+    const services = {
+      cwd,
+      agentDir: runtimeAgentDir,
+      modelRuntime,
+      settingsManager,
+      resourceLoader,
+      diagnostics: [],
+    };
+    return { ...created, services, diagnostics: [] };
+  };
+
+  const initial = await createRuntime({
+    cwd: launchProject,
+    agentDir,
+    sessionManager: piPackage.SessionManager.inMemory(launchProject),
+  });
+  const runtime = new piPackage.AgentSessionRuntime(
+    initial.session,
+    initial.services,
+    createRuntime,
+    initial.diagnostics,
+  );
+  await runtime.session.bindExtensions({});
+  assertPowerShellState(runtime.session, label, "launch session", false, true, launchProject);
+
+  let retainedPreBindRow;
+  runtime.setRebindSession(async (replacement) => {
+    const source = replacement
+      .getAllTools()
+      .find((tool) => tool.name === "powershell")?.sourceInfo.source;
+    if (source === "builtin") {
+      throw new Error("cross-cwd PowerShell was still native at the replacement pre-bind render boundary");
+    }
+    retainedPreBindRow = createPowerShellRow(
+      label,
+      "replacement pre-bind",
+      replacement.getToolDefinition("powershell"),
+      targetProject,
+    );
+    await replacement.bindExtensions({});
+  });
+  await runtime.switchSession(targetFile);
+  if (!retainedPreBindRow) throw new Error("cross-cwd replacement did not construct its pre-bind row");
+  if (!runtime.session.getActiveToolNames().includes("powershell")) {
+    throw new Error("cross-cwd replacement did not enable target-configured PowerShell");
+  }
+  if (retainedPreBindRow.render(100).length !== 0) {
+    throw new Error("cross-cwd replacement retained a stock-rendering pre-bind PowerShell row");
+  }
+}
+
+await exerciseLoad("disabled", { defaultEnabled: false });
+await exerciseLoad("enabled", { defaultEnabled: true });
+await exerciseLoad("late", { defaultEnabled: false, enableAfterLoad: true });
+await exerciseCrossCwdReplacement();
 JS
 )
   status=$?
   [ "$status" -eq 0 ] || fail "Pi optional PowerShell wrapper failed: $out"
   [ -z "$out" ] || fail "Pi optional PowerShell wrapper printed output: $out"
-  pass "Pi's native PowerShell stays disabled when omitted and uses Calm rendering across enabled, enable-after-load, cross-cwd resume, and reload boundaries"
+  pass "Pi's native PowerShell preserves active state and Calm rendering across disabled, enabled, late turn activation, real cross-cwd replacement, and reload boundaries"
 }
 
 test_calm_activation_collision_and_regression_bound() {
@@ -687,6 +807,9 @@ test_calm_activation_collision_and_regression_bound() {
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const packageRoot = process.env.PI_PACKAGE_DIR;
+Object.defineProperty(process, "platform", { value: "win32" });
+const piPackage = await import(pathToFileURL(`${packageRoot}/dist/index.js`).href);
+const supportsPowerShell = typeof piPackage.createPowerShellToolDefinition === "function";
 const { ToolExecutionComponent } = await import(
   pathToFileURL(`${packageRoot}/dist/modes/interactive/components/tool-execution.js`).href
 );
@@ -704,6 +827,7 @@ setCapabilities({ images: null, trueColor: true, hyperlinks: false });
 // ExtensionRunner.getAllRegisteredTools).
 const foreignPath = fileURLToPath(pathToFileURL(process.env.FOREIGN_EXT).href);
 const FOREIGN_MARKER = "FOREIGN_BASH_EXECUTED";
+const FOREIGN_POWERSHELL_MARKER = "FOREIGN_POWERSHELL_EXECUTED";
 const foreignBash = {
   name: "bash",
   label: "Foreign bash",
@@ -713,8 +837,23 @@ const foreignBash = {
     return { content: [{ type: "text", text: FOREIGN_MARKER }], details: {}, isError: false };
   },
 };
+const foreignPowerShell = {
+  name: "powershell",
+  label: "Foreign PowerShell",
+  description: "A different extension's PowerShell override.",
+  parameters: { type: "object", properties: {} },
+  async execute() {
+    return { content: [{ type: "text", text: FOREIGN_POWERSHELL_MARKER }], details: {}, isError: false };
+  },
+};
 
-const registry = new Map([["bash", { tool: foreignBash, ownerPath: foreignPath }]]);
+const registry = new Map([
+  ["bash", { tool: foreignBash, ownerPath: foreignPath }],
+  ...(supportsPowerShell
+    ? [["powershell", { tool: foreignPowerShell, ownerPath: foreignPath }]]
+    : []),
+]);
+const activeTools = supportsPowerShell ? ["powershell"] : [];
 const notifications = [];
 const diagnostics = [];
 const originalConsoleError = console.error;
@@ -739,7 +878,7 @@ const pi = {
     }
   },
   getActiveTools() {
-    return [];
+    return [...activeTools];
   },
   getAllTools() {
     return Array.from(registry.entries()).map(([name, { ownerPath }]) => ({
@@ -757,7 +896,8 @@ try {
   threw = true;
 }
 if (threw) throw new Error("Calm's own factory threw while config/calm was absent and another extension already owned bash");
-if (registry.size !== 1) {
+const expectedInitialSize = supportsPowerShell ? 2 : 1;
+if (registry.size !== expectedInitialSize) {
   throw new Error(`Calm registered built-ins at load time despite config/calm being absent: ${JSON.stringify(Array.from(registry.keys()))}`);
 }
 if (!calmCommand || !handlers.has("session_start")) {
@@ -804,6 +944,10 @@ const ctx = {
 };
 console.error = (...args) => diagnostics.push(args.join(" "));
 await calmCommand.handler("", ctx);
+await handlers.get("session_start")(
+  { type: "session_start", reason: "new" },
+  { ...ctx, cwd: process.cwd() },
+);
 console.error = originalConsoleError;
 
 const bashEntry = registry.get("bash");
@@ -813,6 +957,19 @@ if (bashEntry.tool !== foreignBash) {
 const bashResult = await bashEntry.tool.execute();
 if (bashResult.content[0]?.text !== FOREIGN_MARKER) {
   throw new Error("the foreign extension's bash tool no longer executes its own real behavior");
+}
+if (supportsPowerShell) {
+  const powerShellEntry = registry.get("powershell");
+  if (powerShellEntry.tool !== foreignPowerShell) {
+    throw new Error("Calm replaced the foreign extension's PowerShell registration");
+  }
+  const powerShellResult = await powerShellEntry.tool.execute();
+  if (powerShellResult.content[0]?.text !== FOREIGN_POWERSHELL_MARKER) {
+    throw new Error("the foreign extension's PowerShell tool no longer executes its own real behavior");
+  }
+  if (!activeTools.includes("powershell")) {
+    throw new Error("Calm changed the foreign PowerShell tool's active state");
+  }
 }
 for (const name of ["read", "edit", "write", "grep", "find", "ls"]) {
   const entry = registry.get(name);
@@ -832,9 +989,26 @@ if (notifications[0].type !== "warning") {
 if (!notifications[0].message.includes("bash") || !notifications[0].message.toLowerCase().includes("calm")) {
   throw new Error(`contested-tool notification did not name the tool clearly: ${JSON.stringify(notifications[0])}`);
 }
+if (supportsPowerShell && !notifications[0].message.includes("powershell")) {
+  throw new Error(`contested-tool notification omitted PowerShell: ${JSON.stringify(notifications[0])}`);
+}
 const sawBashDiagnostic = diagnostics.some((line) => line.includes("bash"));
 if (!sawBashDiagnostic) {
   throw new Error(`expected a console diagnostic naming the skipped built-in too; saw: ${JSON.stringify(diagnostics)}`);
+}
+if (supportsPowerShell) {
+  const sawPowerShellSkip = diagnostics.some(
+    (line) => line.includes("powershell") && line.includes("skipped claiming"),
+  );
+  const sawPowerShellLoss = diagnostics.some(
+    (line) =>
+      line.includes("powershell") &&
+      line.includes(foreignPath) &&
+      line.includes("also claimed"),
+  );
+  if (!sawPowerShellSkip || !sawPowerShellLoss) {
+    throw new Error(`expected PowerShell collision and owner diagnostics; saw: ${JSON.stringify(diagnostics)}`);
+  }
 }
 
 // The documented bound itself: still non-empty after Calm is now active, because it
@@ -864,7 +1038,7 @@ JS
   out=$(cat "$output_file")
   [ "$status" -eq 0 ] || fail "Pi calm activation/collision/regression-bound path failed: $out"
   [ -z "$out" ] || fail "Pi calm activation/collision/regression-bound test printed output: $out"
-  pass "Calm's first same-session /calm activation claims every uncontested built-in, leaves a foreign bash tool fully intact and callable, warns prominently and logs the contested name, and only rows constructed before that activation - the documented bound - fail to retroactively collapse"
+  pass "Calm's first same-session /calm activation preserves foreign shell tools, reports contested owners, claims uncontested built-ins, and keeps the documented pre-activation row bound"
 }
 
 test_rendering_and_session_lifecycle() {
