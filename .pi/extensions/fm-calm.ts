@@ -90,6 +90,25 @@ type StandardShellState = {
   result?: Component;
 };
 
+type InitialToolArgs = {
+  tools?: string[];
+  excludeTools?: string[];
+  noTools?: boolean;
+  noBuiltinTools?: boolean;
+};
+
+type PiPowerShellFeatures = {
+  createPowerShellToolDefinition?: DefinitionFactory<any, any, any>;
+  getAgentDir?: () => string;
+  parseArgs?: (args: string[]) => InitialToolArgs;
+  SettingsManager?: {
+    create: (
+      cwd: string,
+      agentDir?: string,
+    ) => { getDefaultTools?: () => string[] | undefined };
+  };
+};
+
 const extensionFile = fileURLToPath(import.meta.url);
 const extensionDir = dirname(extensionFile);
 const root = resolve(extensionDir, "../..");
@@ -331,12 +350,66 @@ export default function (pi: ExtensionAPI) {
   // platform-gated instead of statically importing the new export: older Pi releases
   // must still load this extension, and non-Windows Pi cannot execute that tool.
   const optionalPowerShellFactory = (
-    PiCodingAgent as unknown as {
-      createPowerShellToolDefinition?: DefinitionFactory<any, any, any>;
-    }
+    PiCodingAgent as unknown as PiPowerShellFeatures
   ).createPowerShellToolDefinition;
-  if (process.platform === "win32" && optionalPowerShellFactory) {
-    wrappedBuiltIns.push(wrapBuiltIn(optionalPowerShellFactory));
+  const powerShellFeatures = PiCodingAgent as unknown as PiPowerShellFeatures;
+  const optionalPowerShellWrapper =
+    process.platform === "win32" && optionalPowerShellFactory
+      ? wrapBuiltIn(optionalPowerShellFactory)
+      : undefined;
+  const powerShellReloadStateSymbol = Symbol.for(
+    "firstmate.fm-calm.powershell-reload-state",
+  );
+  const powerShellReloadState = (() => {
+    if (!optionalPowerShellWrapper) return new Map<string, boolean>();
+    const symbols = globalThis as typeof globalThis & { [key: symbol]: unknown };
+    const existing = symbols[powerShellReloadStateSymbol];
+    if (existing instanceof Map) return existing as Map<string, boolean>;
+    const created = new Map<string, boolean>();
+    symbols[powerShellReloadStateSymbol] = created;
+    return created;
+  })();
+  const powerShellReloadKey = `${extensionRealFile}\0${fmHome}\0${process.cwd()}`;
+  const powerShellWasActiveBeforeReload = powerShellReloadState.get(powerShellReloadKey);
+  powerShellReloadState.delete(powerShellReloadKey);
+
+  const powerShellConfiguredAtLoad = (): boolean => {
+    let args: InitialToolArgs | undefined;
+    try {
+      args = powerShellFeatures.parseArgs?.(process.argv.slice(2));
+    } catch {
+      args = undefined;
+    }
+    if (args?.excludeTools?.includes("powershell")) return false;
+    if (args?.tools) return args.tools.includes("powershell");
+    if (args?.noTools || args?.noBuiltinTools) return false;
+
+    if (!powerShellFeatures.SettingsManager || !powerShellFeatures.getAgentDir) {
+      return false;
+    }
+    try {
+      return (
+        powerShellFeatures.SettingsManager.create(
+          process.cwd(),
+          powerShellFeatures.getAgentDir(),
+        )
+          .getDefaultTools?.()
+          ?.includes("powershell") ?? false
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(
+        `Firstmate Calm: native PowerShell activation check unavailable, leaving its wrapper disabled. ${reason}`,
+      );
+      return false;
+    }
+  };
+
+  if (
+    optionalPowerShellWrapper &&
+    (powerShellWasActiveBeforeReload ?? powerShellConfiguredAtLoad())
+  ) {
+    wrappedBuiltIns.push(optionalPowerShellWrapper);
   }
 
   // True once this extension has handled built-in registration for its lifetime:
@@ -377,6 +450,13 @@ export default function (pi: ExtensionAPI) {
   // presentation does not apply to it.
   function activateBuiltInsIfNeeded(ui: ExtensionUIContext): void {
     if (builtInsRegistered) return;
+    if (
+      optionalPowerShellWrapper &&
+      !wrappedBuiltIns.includes(optionalPowerShellWrapper) &&
+      pi.getActiveTools().includes("powershell")
+    ) {
+      wrappedBuiltIns.push(optionalPowerShellWrapper);
+    }
     const contested = contestedBuiltIns();
     const contestedNames = new Set(contested.map((tool) => tool.name));
     for (const tool of wrappedBuiltIns) {
@@ -481,7 +561,17 @@ export default function (pi: ExtensionAPI) {
     applyWorkingPresentation(ctx.ui);
   });
 
-  pi.on("session_shutdown", (_event, ctx) => {
+  pi.on("session_shutdown", (event, ctx) => {
+    if (event.reason === "reload" && optionalPowerShellWrapper) {
+      try {
+        powerShellReloadState.set(
+          powerShellReloadKey,
+          pi.getActiveTools().includes("powershell"),
+        );
+      } catch {
+        powerShellReloadState.delete(powerShellReloadKey);
+      }
+    }
     agentRunActive = false;
     applyWorkingPresentation(ctx.ui);
   });

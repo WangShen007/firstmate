@@ -472,7 +472,10 @@ JS
   mkdir -p \
     "$fixture/project/.pi/extensions/lib" \
     "$fixture/project/node_modules/@earendil-works" \
-    "$fixture/home/config"
+    "$fixture/home-disabled/config" \
+    "$fixture/home-enabled/config" \
+    "$fixture/agent-disabled" \
+    "$fixture/agent-enabled"
   cp "$EXT" "$fixture/project/.pi/extensions/fm-calm.ts"
   cp "$ASSISTANT_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-assistant-layout.ts"
   cp "$OPERATIONAL_USER_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-operational-user-layout.ts"
@@ -483,45 +486,88 @@ JS
   ln -s "$PI_PACKAGE_DIR/node_modules/@earendil-works/pi-tui" "$fixture/project/node_modules/@earendil-works/pi-tui"
   ln -s "$PI_PACKAGE_DIR/node_modules/typebox" "$fixture/project/node_modules/typebox"
   printf '%s\n' '{"type":"module"}' >"$fixture/project/package.json"
-  printf '%s\n' on >"$fixture/home/config/calm"
+  printf '%s\n' on >"$fixture/home-disabled/config/calm"
+  printf '%s\n' on >"$fixture/home-enabled/config/calm"
+  printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-disabled/settings.json"
+  printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-enabled/settings.json"
 
   out=$(cd "$fixture/project" && \
     EXT="$fixture/project/.pi/extensions/fm-calm.ts" \
-    FM_HOME="$fixture/home" \
+    FIXTURE="$fixture" \
+    PI_PACKAGE_DIR="$PI_PACKAGE_DIR" \
     node --input-type=module 2>&1 <<'JS'
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-// Pi only exposes native PowerShell on Windows. Simulate that platform in this
-// isolated capability fixture so the real 0.84.3 export is exercised on CI hosts
-// that do not run Windows.
+const piPackage = await import(pathToFileURL(`${process.env.PI_PACKAGE_DIR}/dist/index.js`).href);
 Object.defineProperty(process, "platform", { value: "win32" });
-const tools = [];
-const handlers = new Map();
-const pi = {
-  events: { emit() {}, on() {} },
-  on(event, handler) { handlers.set(event, handler); },
-  registerCommand() {},
-  registerEntryRenderer() {},
-  registerTool(tool) { tools.push(tool); },
-  getAllTools() { return tools.map((tool) => ({ name: tool.name, sourceInfo: { source: "extension", path: "self" } })); },
-};
 const extension = await import(`${pathToFileURL(process.env.EXT).href}?powershell=${Date.now()}`);
-extension.default(pi);
-const names = tools.map((tool) => tool.name).sort();
-const expected = ["bash", "edit", "find", "grep", "ls", "powershell", "read", "write"];
-if (JSON.stringify(names) !== JSON.stringify(expected)) {
-  throw new Error(`optional PowerShell wrapper was not registered: ${JSON.stringify(names)}`);
+
+async function exercise(label, defaultEnabled) {
+  const project = resolve(process.env.FIXTURE, "project");
+  const agentDir = resolve(process.env.FIXTURE, `agent-${label}`);
+  process.env.FM_HOME = resolve(process.env.FIXTURE, `home-${label}`);
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  const settingsManager = piPackage.SettingsManager.create(project, agentDir);
+  const resourceLoader = new piPackage.DefaultResourceLoader({
+    cwd: project,
+    agentDir,
+    settingsManager,
+    extensionFactories: [{ name: "fm-calm", factory: extension.default }],
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+  });
+  await resourceLoader.reload();
+  if (resourceLoader.getExtensions().errors.length > 0) {
+    throw new Error(JSON.stringify(resourceLoader.getExtensions().errors));
+  }
+  const modelRuntime = await piPackage.ModelRuntime.create({
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  const { session } = await piPackage.createAgentSession({
+    cwd: project,
+    agentDir,
+    settingsManager,
+    resourceLoader,
+    sessionManager: piPackage.SessionManager.inMemory(project),
+    modelRuntime,
+  });
+
+  function assertPowerShellState(stage) {
+    const active = session.getActiveToolNames().includes("powershell");
+    if (active !== defaultEnabled) {
+      throw new Error(`${label} PowerShell was ${active ? "enabled" : "disabled"} after ${stage}`);
+    }
+    const source = session.getAllTools().find((tool) => tool.name === "powershell")?.sourceInfo.source;
+    if ((source !== "builtin") !== defaultEnabled) {
+      throw new Error(`${label} PowerShell had unexpected ${source} ownership after ${stage}`);
+    }
+    if (defaultEnabled) {
+      const powershell = session.getToolDefinition("powershell");
+      if (!powershell || powershell.renderShell !== "self" || typeof powershell.renderCall !== "function" || typeof powershell.renderResult !== "function") {
+        throw new Error(`enabled PowerShell did not retain Calm's render slots after ${stage}`);
+      }
+    }
+  }
+
+  assertPowerShellState("load");
+  await session.reload();
+  assertPowerShellState("reload");
 }
-const powershell = tools.find((tool) => tool.name === "powershell");
-if (!powershell || powershell.renderShell !== "self" || typeof powershell.renderCall !== "function" || typeof powershell.renderResult !== "function") {
-  throw new Error("optional PowerShell wrapper did not preserve both Pi render slots");
-}
+
+await exercise("disabled", false);
+await exercise("enabled", true);
 JS
 )
   status=$?
   [ "$status" -eq 0 ] || fail "Pi optional PowerShell wrapper failed: $out"
   [ -z "$out" ] || fail "Pi optional PowerShell wrapper printed output: $out"
-  pass "Pi's optional native PowerShell export is feature-probed and Calm wraps it only on the supported Windows platform"
+  pass "Pi's optional native PowerShell export stays disabled across load and reload when defaultTools omits it, while enabled PowerShell is synchronously wrapped across both paths"
 }
 
 test_calm_activation_collision_and_regression_bound() {

@@ -16,7 +16,7 @@ Changing persisted context to remove hidden content, filtering provider context,
 Pi 0.81.1 was installed when Calm was first built, Pi 0.82.0 was the later reverification target, and Pi 0.84.3 is the current adaptation verification target.
 The inspected Pi CHANGELOG shows no breaking change to Calm's patched presentation seams, so all three versions remain verification evidence rather than compatibility bounds.
 The exported classes used by the adapters (`AssistantMessageComponent` and `InteractiveMode`) are undocumented internals with no stated version guarantee.
-`tests/fm-calm-pi-extension.test.sh` records the installed Pi version as evidence without gating on it, covers both newer synthetic versions and an unavailable adapter seam, and feature-probes Pi's optional PowerShell export.
+`tests/fm-calm-pi-extension.test.sh` records the installed Pi version as evidence without gating on it, covers both newer synthetic versions and an unavailable adapter seam, and feature-probes Pi's optional PowerShell export and active-tool selection.
 
 ### Built-in tool override constraints
 
@@ -207,7 +207,7 @@ The test fixture enumerates every class below through the centralized policy, an
 | `genuine-agent-response` | Assistant text in `AssistantMessageComponent` | Visible. |
 | `assistant-working-note` | Assistant text in an `AssistantMessageComponent` message the model did not end its response with, identified by its own `stopReason` of `toolUse`, or of `length` with tool calls present | The text blocks are removed from the shallow presentation copy before layout, so a `toolUse` message carrying only narration occupies zero rows (reverified on Pi 0.84.3); a still-streaming `pending` message is never filtered, so narration is briefly visible before the marker flips. |
 | `assistant-thinking` | Thinking content in `AssistantMessageComponent` | Collapsed reasoning is removed from the shallow presentation copy before layout and occupies zero rows; explicit expansion renders the original reasoning. |
-| `assistant-tool-call` | `ToolExecutionComponent` | The seven original built-ins, Pi's optional native `powershell` on supported Windows releases, and `fm_watch_arm_pi` are hidden; arbitrary custom tools remain an unsupported boundary. |
+| `assistant-tool-call` | `ToolExecutionComponent` | The seven original built-ins, Pi's optional native `powershell` when enabled on supported Windows releases, and `fm_watch_arm_pi` are hidden; arbitrary custom tools remain an unsupported boundary. |
 | `tool-result` | `ToolExecutionComponent` | Text results for the controlled tools hidden; arbitrary custom results remain an unsupported boundary. |
 | `tool-image` | Image children appended outside tool renderer slots | Unsupported boundary; remains visible. |
 | `user-bash` | `BashExecutionComponent` for `!` and `!!` | Unsupported boundary; remains visible. |
@@ -503,16 +503,19 @@ FM_TEST_SUMMARY_FAMILY family=pure-contract-unit count=30 duration_ms=277700 fai
 
 ## 2026-08-25 Pi 0.84.3 adaptation verification
 
-Pi 0.84.3 keeps both API-probed presentation seams and the existing deterministic Calm guarantees. It also exports an optional native `powershell` built-in on the supported Windows platform; Calm now feature-probes that export and wraps it only when present on Windows, preserving older Pi releases and non-Windows installs.
-The live follow-up assertions now wait for Pi's terminal transcript to catch up with the persisted session marker. Pi 0.84.3 writes the completed turn to its JSONL session before the TUI repaint finishes; waiting for both visible result markers prevents a false duplicate-answer failure without changing the semantic or persistence assertions.
+Pi 0.84.3 keeps both API-probed presentation seams and the existing deterministic Calm guarantees.
+It also exports an optional native `powershell` built-in on the supported Windows platform; Calm now feature-probes that export and Pi's tool-selection APIs, wraps it only when enabled on Windows, and preserves the active selection across reloads without affecting older Pi releases or non-Windows installs.
+The live follow-up assertions now wait for Pi's terminal transcript to catch up with the persisted session marker.
+Pi 0.84.3 writes the completed turn to its JSONL session before the TUI repaint finishes; waiting for both visible result markers prevents a false duplicate-answer failure without changing the semantic or persistence assertions.
 
-The adaptation was validated with a temporary Pi 0.84.3 installation and the global Pi 0.82.1 installation. The PowerShell path was exercised through an isolated `process.platform="win32"` capability fixture against the real 0.84.3 export; no Windows host was available in this environment.
+The adaptation was validated with a temporary Pi 0.84.3 installation and the global Pi 0.82.1 installation.
+The PowerShell path was exercised through Pi 0.84.3's real `AgentSession` load and reload paths under an isolated `process.platform="win32"` capability fixture; no Windows host was available in this environment.
 
 ```text
 $ PATH=/tmp/fm-pi-0843-bin:$PATH \
   FM_PI_PACKAGE_DIR=/tmp/fm-pi-0843.Iebp8b/node_modules/@earendil-works/pi-coding-agent \
   tests/fm-calm-pi-extension.test.sh
-ok - Pi's optional native PowerShell export is feature-probed and Calm wraps it only on the supported Windows platform
+ok - Pi's optional native PowerShell export stays disabled across load and reload when defaultTools omits it, while enabled PowerShell is synchronously wrapped across both paths
 ok - Pi operational follow-up E2E processes exact user-role notifications once while Calm hides current and adjacent rows, Calm off and absent render them, and restart preserves semantics
 ok - Pi calm native E2E replaces the stock working row with a moving, resize-clamped working ship that freezes and resumes across two working periods in one Pi session, clears on abort, keeps captain turns visible, hides exact operational user rows without changing persistence, restores stock rendering Calm-off, survives restart, and preserves export plus Ctrl+O behavior
 exit 0
