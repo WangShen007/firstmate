@@ -127,6 +127,9 @@ function registerCalm() {
     },
     registerEntryRenderer() {},
     registerTool() {},
+    getActiveTools() {
+      return [];
+    },
     getAllTools() {
       return [];
     },
@@ -257,6 +260,12 @@ const pi = {
   },
   registerEntryRenderer() {},
   registerTool() {},
+  getActiveTools() {
+    return [];
+  },
+  getAllTools() {
+    return [];
+  },
 };
 
 let threw = false;
@@ -388,7 +397,6 @@ test_builtin_gate_load_time() {
     EXT="$fixture/project/.pi/extensions/fm-calm.ts" \
     HOME_OFF="$fixture/home-off" \
     HOME_ON="$fixture/home-on" \
-    PI_PACKAGE_DIR="$PI_PACKAGE_DIR" \
     node --input-type=module) >"$output_file" 2>&1 <<'JS'
 import { pathToFileURL } from "node:url";
 
@@ -404,6 +412,9 @@ function fakePi() {
     registerEntryRenderer() {},
     registerTool(tool) {
       tools.push(tool);
+    },
+    getActiveTools() {
+      return [];
     },
     getAllTools() {
       return tools.map((tool) => ({ name: tool.name, sourceInfo: { source: "extension", path: "self" } }));
@@ -431,11 +442,6 @@ const extensionOn = await import(`${pathToFileURL(process.env.EXT).href}?gate-on
 extensionOn.default(onRun.pi);
 const names = onRun.tools.map((t) => t.name).sort();
 const expected = ["bash", "edit", "find", "grep", "ls", "read", "write"];
-const piPackage = await import(`${pathToFileURL(`${process.env.PI_PACKAGE_DIR}/dist/index.js`).href}`);
-if (process.platform === "win32" && typeof piPackage.createPowerShellToolDefinition === "function") {
-  expected.push("powershell");
-}
-expected.sort();
 if (JSON.stringify(names) !== JSON.stringify(expected)) {
   throw new Error(`Calm registered ${JSON.stringify(names)} synchronously at load with config/calm=on, expected ${JSON.stringify(expected)}`);
 }
@@ -444,7 +450,7 @@ JS
   out=$(cat "$output_file")
   [ "$status" -eq 0 ] || fail "Pi calm gate-at-load-time path failed: $out"
   [ -z "$out" ] || fail "Pi calm gate-at-load-time test printed output: $out"
-  pass "Calm registers none of its controlled built-in wrappers at load while config/calm is off, and all supported wrappers synchronously at load while config/calm is on"
+  pass "Calm registers no wrappers at load while off and only the seven always-available wrappers before Pi exposes active optional tools"
 }
 
 test_optional_powershell_wrapper() {
@@ -472,10 +478,15 @@ JS
   mkdir -p \
     "$fixture/project/.pi/extensions/lib" \
     "$fixture/project/node_modules/@earendil-works" \
+    "$fixture/resume-project/.pi" \
     "$fixture/home-disabled/config" \
     "$fixture/home-enabled/config" \
+    "$fixture/home-late/config" \
+    "$fixture/home-cross-cwd/config" \
     "$fixture/agent-disabled" \
-    "$fixture/agent-enabled"
+    "$fixture/agent-enabled" \
+    "$fixture/agent-late" \
+    "$fixture/agent-cross-cwd"
   cp "$EXT" "$fixture/project/.pi/extensions/fm-calm.ts"
   cp "$ASSISTANT_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-assistant-layout.ts"
   cp "$OPERATIONAL_USER_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-operational-user-layout.ts"
@@ -488,8 +499,13 @@ JS
   printf '%s\n' '{"type":"module"}' >"$fixture/project/package.json"
   printf '%s\n' on >"$fixture/home-disabled/config/calm"
   printf '%s\n' on >"$fixture/home-enabled/config/calm"
+  printf '%s\n' on >"$fixture/home-late/config/calm"
+  printf '%s\n' on >"$fixture/home-cross-cwd/config/calm"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-disabled/settings.json"
   printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-enabled/settings.json"
+  printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-late/settings.json"
+  printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-cross-cwd/settings.json"
+  printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/resume-project/.pi/settings.json"
 
   out=$(cd "$fixture/project" && \
     EXT="$fixture/project/.pi/extensions/fm-calm.ts" \
@@ -500,11 +516,29 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const piPackage = await import(pathToFileURL(`${process.env.PI_PACKAGE_DIR}/dist/index.js`).href);
+const { ToolExecutionComponent } = await import(
+  pathToFileURL(`${process.env.PI_PACKAGE_DIR}/dist/modes/interactive/components/tool-execution.js`).href
+);
+const { initTheme } = await import(
+  pathToFileURL(`${process.env.PI_PACKAGE_DIR}/dist/modes/interactive/theme/theme.js`).href
+);
+const { setCapabilities } = await import(
+  pathToFileURL(`${process.env.PI_PACKAGE_DIR}/node_modules/@earendil-works/pi-tui/dist/index.js`).href
+);
+initTheme("dark");
+setCapabilities({ images: null, trueColor: true, hyperlinks: false });
 Object.defineProperty(process, "platform", { value: "win32" });
 const extension = await import(`${pathToFileURL(process.env.EXT).href}?powershell=${Date.now()}`);
 
-async function exercise(label, defaultEnabled) {
-  const project = resolve(process.env.FIXTURE, "project");
+function enablePowerShellAfterLoad(pi) {
+  pi.on("session_start", () => {
+    pi.setActiveTools([...new Set([...pi.getActiveTools(), "powershell"])]);
+  });
+}
+
+async function exercise(label, { defaultEnabled, enableAfterLoad = false, crossCwd = false }) {
+  const launchProject = resolve(process.env.FIXTURE, "project");
+  const project = crossCwd ? resolve(process.env.FIXTURE, "resume-project") : launchProject;
   const agentDir = resolve(process.env.FIXTURE, `agent-${label}`);
   process.env.FM_HOME = resolve(process.env.FIXTURE, `home-${label}`);
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -514,7 +548,10 @@ async function exercise(label, defaultEnabled) {
     cwd: project,
     agentDir,
     settingsManager,
-    extensionFactories: [{ name: "fm-calm", factory: extension.default }],
+    extensionFactories: [
+      { name: "fm-calm", factory: extension.default },
+      ...(enableAfterLoad ? [{ name: "power-enabler", factory: enablePowerShellAfterLoad }] : []),
+    ],
     noExtensions: true,
     noSkills: true,
     noPromptTemplates: true,
@@ -525,6 +562,14 @@ async function exercise(label, defaultEnabled) {
   if (resourceLoader.getExtensions().errors.length > 0) {
     throw new Error(JSON.stringify(resourceLoader.getExtensions().errors));
   }
+  function normalizeCalmSource() {
+    const loaded = resourceLoader
+      .getExtensions()
+      .extensions.find((candidate) => candidate.path === "<inline:fm-calm>");
+    if (!loaded) throw new Error(`${label} did not load Calm`);
+    Object.assign(loaded.sourceInfo, { source: "local", path: process.env.EXT });
+  }
+  normalizeCalmSource();
   const modelRuntime = await piPackage.ModelRuntime.create({
     modelsPath: null,
     refreshOnCreate: false,
@@ -536,38 +581,72 @@ async function exercise(label, defaultEnabled) {
     resourceLoader,
     sessionManager: piPackage.SessionManager.inMemory(project),
     modelRuntime,
+    sessionStartEvent: crossCwd
+      ? { type: "session_start", reason: "resume", previousSessionFile: "cross-project-session.jsonl" }
+      : undefined,
   });
 
-  function assertPowerShellState(stage) {
+  function assertPowerShellState(stage, expectedActive, expectedWrapped) {
     const active = session.getActiveToolNames().includes("powershell");
-    if (active !== defaultEnabled) {
+    if (active !== expectedActive) {
       throw new Error(`${label} PowerShell was ${active ? "enabled" : "disabled"} after ${stage}`);
     }
     const source = session.getAllTools().find((tool) => tool.name === "powershell")?.sourceInfo.source;
-    if ((source !== "builtin") !== defaultEnabled) {
+    if ((source !== "builtin") !== expectedWrapped) {
       throw new Error(`${label} PowerShell had unexpected ${source} ownership after ${stage}`);
     }
-    if (defaultEnabled) {
-      const powershell = session.getToolDefinition("powershell");
-      if (!powershell || powershell.renderShell !== "self" || typeof powershell.renderCall !== "function" || typeof powershell.renderResult !== "function") {
-        throw new Error(`enabled PowerShell did not retain Calm's render slots after ${stage}`);
-      }
+    const powershell = session.getToolDefinition("powershell");
+    if (!powershell) throw new Error(`${label} lacked the native PowerShell definition after ${stage}`);
+    const row = new ToolExecutionComponent(
+      "powershell",
+      `${label}-${stage}`,
+      { command: "Write-Output calm" },
+      { showImages: false },
+      powershell,
+      { requestRender() {} },
+      project,
+    );
+    row.markExecutionStarted();
+    row.setArgsComplete();
+    row.updateResult({
+      content: [{ type: "text", text: "CALM_POWERSHELL_RESULT" }],
+      details: {},
+      isError: false,
+    });
+    const rendered = row.render(100);
+    if (expectedWrapped ? rendered.length !== 0 : rendered.length === 0) {
+      throw new Error(`${label} PowerShell rendered ${rendered.length} rows after ${stage}`);
     }
   }
 
-  assertPowerShellState("load");
-  await session.reload();
-  assertPowerShellState("reload");
+  assertPowerShellState("registry construction", defaultEnabled, false);
+  const extensionErrors = [];
+  await session.bindExtensions({ onError: (error) => extensionErrors.push(error) });
+  if (extensionErrors.length > 0) throw new Error(JSON.stringify(extensionErrors));
+  const enabled = defaultEnabled || enableAfterLoad;
+  assertPowerShellState("session load", enabled, enabled);
+  let checkedReloadBoundary = false;
+  await session.reload({
+    beforeSessionStart: () => {
+      normalizeCalmSource();
+      assertPowerShellState("reload registry construction", enabled, enabled);
+      checkedReloadBoundary = true;
+    },
+  });
+  if (!checkedReloadBoundary) throw new Error(`${label} reload skipped its pre-session boundary`);
+  assertPowerShellState("reload", enabled, enabled);
 }
 
-await exercise("disabled", false);
-await exercise("enabled", true);
+await exercise("disabled", { defaultEnabled: false });
+await exercise("enabled", { defaultEnabled: true });
+await exercise("late", { defaultEnabled: false, enableAfterLoad: true });
+await exercise("cross-cwd", { defaultEnabled: true, crossCwd: true });
 JS
 )
   status=$?
   [ "$status" -eq 0 ] || fail "Pi optional PowerShell wrapper failed: $out"
   [ -z "$out" ] || fail "Pi optional PowerShell wrapper printed output: $out"
-  pass "Pi's optional native PowerShell export stays disabled across load and reload when defaultTools omits it, while enabled PowerShell is synchronously wrapped across both paths"
+  pass "Pi's native PowerShell stays disabled when omitted and uses Calm rendering across enabled, enable-after-load, cross-cwd resume, and reload boundaries"
 }
 
 test_calm_activation_collision_and_regression_bound() {
@@ -658,6 +737,9 @@ const pi = {
     if (!registry.has(tool.name)) {
       registry.set(tool.name, { tool, ownerPath: extPath });
     }
+  },
+  getActiveTools() {
+    return [];
   },
   getAllTools() {
     return Array.from(registry.entries()).map(([name, { ownerPath }]) => ({
@@ -876,6 +958,9 @@ const pi = {
     if (existingIndex === -1) tools.push(tool);
     else tools[existingIndex] = tool;
   },
+  getActiveTools() {
+    return tools.map((tool) => tool.name);
+  },
   getAllTools() {
     // Only Calm itself has registered anything in this fixture, so every entry
     // reports Calm's own extension path; the dedicated collision fixture below is
@@ -915,10 +1000,6 @@ await calmCommand.handler("", { ui: earlyActivationUi });
 
 const names = tools.map((tool) => tool.name);
 const expectedNames = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-const piPackage = await import("@earendil-works/pi-coding-agent");
-if (process.platform === "win32" && typeof piPackage.createPowerShellToolDefinition === "function") {
-  expectedNames.push("powershell");
-}
 if (JSON.stringify(names) !== JSON.stringify(expectedNames)) {
   throw new Error(`unexpected wrapped built-ins: ${names.join(",")}`);
 }
@@ -1567,6 +1648,9 @@ async function loadCalmExtension() {
     registerTool(tool) {
       registeredTools.push(tool.name);
     },
+    getActiveTools() {
+      return [];
+    },
     getAllTools() {
       return [];
     },
@@ -1717,11 +1801,9 @@ for (const persisted of ["on\n", "max\n", "max"]) {
   ui.setHiddenThinkingLabel(undefined);
   requireVisible("midTurn", "MIDTURN_WORKING_NOTE", "scrambled live state");
   calm = await loadCalmExtension();
-  const piPackage = await import("@earendil-works/pi-coding-agent");
-  const expectedBuiltInCount = 7 + (process.platform === "win32" && typeof piPackage.createPowerShellToolDefinition === "function" ? 1 : 0);
-  if (calm.registeredTools.length !== expectedBuiltInCount) {
+  if (calm.registeredTools.length !== 7) {
     throw new Error(
-      `a session restored from ${JSON.stringify(persisted)} claimed ${calm.registeredTools.length} built-in tools instead of ${expectedBuiltInCount}`,
+      `a session restored from ${JSON.stringify(persisted)} claimed ${calm.registeredTools.length} built-in tools instead of 7 before the active registry was available`,
     );
   }
   for (const reason of ["startup", "resume", "new", "fork", "reload"]) {
@@ -2940,6 +3022,9 @@ const pi = {
   },
   registerEntryRenderer() {},
   registerTool() {},
+  getActiveTools() {
+    return [];
+  },
   getAllTools() {
     return [];
   },

@@ -90,23 +90,8 @@ type StandardShellState = {
   result?: Component;
 };
 
-type InitialToolArgs = {
-  tools?: string[];
-  excludeTools?: string[];
-  noTools?: boolean;
-  noBuiltinTools?: boolean;
-};
-
 type PiPowerShellFeatures = {
   createPowerShellToolDefinition?: DefinitionFactory<any, any, any>;
-  getAgentDir?: () => string;
-  parseArgs?: (args: string[]) => InitialToolArgs;
-  SettingsManager?: {
-    create: (
-      cwd: string,
-      agentDir?: string,
-    ) => { getDefaultTools?: () => string[] | undefined };
-  };
 };
 
 const extensionFile = fileURLToPath(import.meta.url);
@@ -352,7 +337,6 @@ export default function (pi: ExtensionAPI) {
   const optionalPowerShellFactory = (
     PiCodingAgent as unknown as PiPowerShellFeatures
   ).createPowerShellToolDefinition;
-  const powerShellFeatures = PiCodingAgent as unknown as PiPowerShellFeatures;
   const optionalPowerShellWrapper =
     process.platform === "win32" && optionalPowerShellFactory
       ? wrapBuiltIn(optionalPowerShellFactory)
@@ -369,46 +353,11 @@ export default function (pi: ExtensionAPI) {
     symbols[powerShellReloadStateSymbol] = created;
     return created;
   })();
-  const powerShellReloadKey = `${extensionRealFile}\0${fmHome}\0${process.cwd()}`;
+  const powerShellReloadKey = `${extensionRealFile}\0${fmHome}`;
   const powerShellWasActiveBeforeReload = powerShellReloadState.get(powerShellReloadKey);
   powerShellReloadState.delete(powerShellReloadKey);
-
-  const powerShellConfiguredAtLoad = (): boolean => {
-    let args: InitialToolArgs | undefined;
-    try {
-      args = powerShellFeatures.parseArgs?.(process.argv.slice(2));
-    } catch {
-      args = undefined;
-    }
-    if (args?.excludeTools?.includes("powershell")) return false;
-    if (args?.tools) return args.tools.includes("powershell");
-    if (args?.noTools || args?.noBuiltinTools) return false;
-
-    if (!powerShellFeatures.SettingsManager || !powerShellFeatures.getAgentDir) {
-      return false;
-    }
-    try {
-      return (
-        powerShellFeatures.SettingsManager.create(
-          process.cwd(),
-          powerShellFeatures.getAgentDir(),
-        )
-          .getDefaultTools?.()
-          ?.includes("powershell") ?? false
-      );
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      console.error(
-        `Firstmate Calm: native PowerShell activation check unavailable, leaving its wrapper disabled. ${reason}`,
-      );
-      return false;
-    }
-  };
-
-  if (
-    optionalPowerShellWrapper &&
-    (powerShellWasActiveBeforeReload ?? powerShellConfiguredAtLoad())
-  ) {
+  const calmActiveAtLoad = loadCalmPreference();
+  if (optionalPowerShellWrapper && powerShellWasActiveBeforeReload && calmActiveAtLoad) {
     wrappedBuiltIns.push(optionalPowerShellWrapper);
   }
 
@@ -416,14 +365,57 @@ export default function (pi: ExtensionAPI) {
   // either all supported wrappers synchronously at load, or only the uncontested
   // subset during first activation.
   let builtInsRegistered = false;
+  let powerShellRegistered = false;
 
   // Gate on Calm already being on at load time. This must stay synchronous and
   // unconditional here (see file header): a foreign-claim check is not reachable at
   // this point, while deferral would make restored rows capture the wrong definition.
   // A Calm-off session or reload registers nothing and creates no collision exposure.
-  if (loadCalmPreference()) {
+  if (calmActiveAtLoad) {
     for (const tool of wrappedBuiltIns) pi.registerTool(tool);
     builtInsRegistered = true;
+    powerShellRegistered =
+      optionalPowerShellWrapper !== undefined &&
+      wrappedBuiltIns.includes(optionalPowerShellWrapper);
+  }
+
+  function registerPowerShellIfActive(): void {
+    if (
+      !calmPresentationIsActive() ||
+      !optionalPowerShellWrapper ||
+      powerShellRegistered
+    ) {
+      return;
+    }
+
+    let activeToolNames: string[];
+    let registered: ToolInfo[];
+    try {
+      activeToolNames = pi.getActiveTools();
+      registered = pi.getAllTools();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(`Firstmate Calm: native PowerShell registry check unavailable. ${reason}`);
+      return;
+    }
+    if (!activeToolNames.includes("powershell")) return;
+
+    const owner = registered.find((info) => info.name === "powershell")?.sourceInfo;
+    if (owner && owner.source !== "builtin") {
+      if (realpathOrSelf(owner.path) === extensionRealFile) {
+        powerShellRegistered = true;
+        if (!wrappedBuiltIns.includes(optionalPowerShellWrapper)) {
+          wrappedBuiltIns.push(optionalPowerShellWrapper);
+        }
+      }
+      return;
+    }
+
+    if (!wrappedBuiltIns.includes(optionalPowerShellWrapper)) {
+      wrappedBuiltIns.push(optionalPowerShellWrapper);
+    }
+    pi.registerTool(optionalPowerShellWrapper);
+    powerShellRegistered = true;
   }
 
   // Which controlled built-ins are currently owned by a different, non-builtin
@@ -449,14 +441,8 @@ export default function (pi: ExtensionAPI) {
   // untouched. Tell the user which built-in Calm could not take over, since Calm's
   // presentation does not apply to it.
   function activateBuiltInsIfNeeded(ui: ExtensionUIContext): void {
+    registerPowerShellIfActive();
     if (builtInsRegistered) return;
-    if (
-      optionalPowerShellWrapper &&
-      !wrappedBuiltIns.includes(optionalPowerShellWrapper) &&
-      pi.getActiveTools().includes("powershell")
-    ) {
-      wrappedBuiltIns.push(optionalPowerShellWrapper);
-    }
     const contested = contestedBuiltIns();
     const contestedNames = new Set(contested.map((tool) => tool.name));
     for (const tool of wrappedBuiltIns) {
@@ -502,10 +488,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", (_event, ctx) => {
-    reportBuiltInLosses();
     calmToolRowRepaints.clear();
     exportRendering = false;
     setCalmPresentation(loadCalmPreference());
+    registerPowerShellIfActive();
+    reportBuiltInLosses();
     setCalmStockExportRendering(false);
     publishPresentationState();
     agentRunActive = false;
@@ -550,9 +537,22 @@ export default function (pi: ExtensionAPI) {
     });
   });
 
+  pi.on("resources_discover", () => {
+    registerPowerShellIfActive();
+  });
+
   pi.on("agent_start", (_event, ctx) => {
+    registerPowerShellIfActive();
     agentRunActive = true;
     applyWorkingPresentation(ctx.ui);
+  });
+
+  pi.on("turn_start", () => {
+    registerPowerShellIfActive();
+  });
+
+  pi.on("tool_result", () => {
+    registerPowerShellIfActive();
   });
 
   // agent_settled is emitted from a finally block, so it also covers abort and failure.
@@ -562,13 +562,17 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (event, ctx) => {
-    if (event.reason === "reload" && optionalPowerShellWrapper) {
-      try {
-        powerShellReloadState.set(
-          powerShellReloadKey,
-          pi.getActiveTools().includes("powershell"),
-        );
-      } catch {
+    if (optionalPowerShellWrapper) {
+      if (event.reason === "reload") {
+        try {
+          powerShellReloadState.set(
+            powerShellReloadKey,
+            pi.getActiveTools().includes("powershell"),
+          );
+        } catch {
+          powerShellReloadState.delete(powerShellReloadKey);
+        }
+      } else {
         powerShellReloadState.delete(powerShellReloadKey);
       }
     }
