@@ -479,15 +479,21 @@ JS
     "$fixture/project/.pi/extensions/lib" \
     "$fixture/project/node_modules/@earendil-works" \
     "$fixture/resume-project/.pi" \
+    "$fixture/rejected-project/.pi" \
+    "$fixture/rejected-disabled-project/.pi" \
     "$fixture/home-disabled/config" \
     "$fixture/home-enabled/config" \
     "$fixture/home-late/config" \
     "$fixture/home-cross-cwd/config" \
+    "$fixture/home-rejected/config" \
+    "$fixture/home-rejected-disabled/config" \
     "$fixture/sessions" \
     "$fixture/agent-disabled" \
     "$fixture/agent-enabled" \
     "$fixture/agent-late" \
-    "$fixture/agent-cross-cwd"
+    "$fixture/agent-cross-cwd" \
+    "$fixture/agent-rejected" \
+    "$fixture/agent-rejected-disabled"
   cp "$EXT" "$fixture/project/.pi/extensions/fm-calm.ts"
   cp "$ASSISTANT_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-assistant-layout.ts"
   cp "$OPERATIONAL_USER_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-operational-user-layout.ts"
@@ -502,11 +508,17 @@ JS
   printf '%s\n' on >"$fixture/home-enabled/config/calm"
   printf '%s\n' on >"$fixture/home-late/config/calm"
   printf '%s\n' on >"$fixture/home-cross-cwd/config/calm"
+  printf '%s\n' on >"$fixture/home-rejected/config/calm"
+  printf '%s\n' on >"$fixture/home-rejected-disabled/config/calm"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-disabled/settings.json"
   printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-enabled/settings.json"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-late/settings.json"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-cross-cwd/settings.json"
+  printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-rejected/settings.json"
+  printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-rejected-disabled/settings.json"
   printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/resume-project/.pi/settings.json"
+  printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/rejected-project/.pi/settings.json"
+  printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/rejected-disabled-project/.pi/settings.json"
 
   out=$(cd "$fixture/project" && \
     EXT="$fixture/project/.pi/extensions/fm-calm.ts" \
@@ -657,19 +669,26 @@ async function exerciseLoad(label, { defaultEnabled, enableAfterLoad = false }) 
   assertPowerShellState(session, label, "reload", enabled, true, project);
 }
 
-async function exerciseCrossCwdReplacement() {
-  const label = "cross-cwd";
-  const targetProject = resolve(process.env.FIXTURE, "resume-project");
-  const agentDir = resolve(process.env.FIXTURE, "agent-cross-cwd");
-  const targetFile = resolve(process.env.FIXTURE, "sessions/cross-cwd.jsonl");
-  process.env.FM_HOME = resolve(process.env.FIXTURE, "home-cross-cwd");
+async function exerciseCrossCwdReplacement({
+  label,
+  targetName,
+  launchActive,
+  expectedActive,
+  projectTrusted,
+}) {
+  const targetProject = resolve(process.env.FIXTURE, targetName);
+  const agentDir = resolve(process.env.FIXTURE, `agent-${label}`);
+  const targetFile = resolve(process.env.FIXTURE, `sessions/${label}.jsonl`);
+  process.env.FM_HOME = resolve(process.env.FIXTURE, `home-${label}`);
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  const trustStore = new piPackage.ProjectTrustStore(agentDir);
+  trustStore.set(targetProject, projectTrusted);
   writeFileSync(
     targetFile,
     `${JSON.stringify({
       type: "session",
       version: piPackage.CURRENT_SESSION_VERSION,
-      id: "cross-cwd-powershell",
+      id: `${label}-powershell`,
       timestamp: new Date().toISOString(),
       cwd: targetProject,
     })}\n`,
@@ -680,7 +699,10 @@ async function exerciseCrossCwdReplacement() {
     refreshOnCreate: false,
   });
   const createRuntime = async ({ cwd, agentDir: runtimeAgentDir, sessionManager, sessionStartEvent }) => {
-    const settingsManager = piPackage.SettingsManager.create(cwd, runtimeAgentDir);
+    const storedTrust = new piPackage.ProjectTrustStore(runtimeAgentDir).get(cwd);
+    const settingsManager = piPackage.SettingsManager.create(cwd, runtimeAgentDir, {
+      projectTrusted: storedTrust ?? true,
+    });
     const resourceLoader = new piPackage.DefaultResourceLoader({
       cwd,
       agentDir: runtimeAgentDir,
@@ -729,15 +751,15 @@ async function exerciseCrossCwdReplacement() {
     initial.diagnostics,
   );
   await runtime.session.bindExtensions({});
-  assertPowerShellState(runtime.session, label, "launch session", false, true, launchProject);
+  assertPowerShellState(runtime.session, label, "launch session", launchActive, true, launchProject);
 
   let retainedPreBindRow;
   runtime.setRebindSession(async (replacement) => {
     const source = replacement
       .getAllTools()
       .find((tool) => tool.name === "powershell")?.sourceInfo.source;
-    if (source === "builtin") {
-      throw new Error("cross-cwd PowerShell was still native at the replacement pre-bind render boundary");
+    if ((source !== "builtin") !== expectedActive) {
+      throw new Error(`${label} PowerShell had unexpected ${source} ownership at the replacement pre-bind render boundary`);
     }
     retainedPreBindRow = createPowerShellRow(
       label,
@@ -748,25 +770,55 @@ async function exerciseCrossCwdReplacement() {
     await replacement.bindExtensions({});
   });
   await runtime.switchSession(targetFile);
-  if (!retainedPreBindRow) throw new Error("cross-cwd replacement did not construct its pre-bind row");
-  if (!runtime.session.getActiveToolNames().includes("powershell")) {
-    throw new Error("cross-cwd replacement did not enable target-configured PowerShell");
+  if (!retainedPreBindRow) throw new Error(`${label} replacement did not construct its pre-bind row`);
+  const replacementActive = runtime.session.getActiveToolNames().includes("powershell");
+  if (replacementActive !== expectedActive) {
+    throw new Error(`${label} replacement ${replacementActive ? "enabled" : "disabled"} PowerShell unexpectedly`);
   }
-  if (retainedPreBindRow.render(100).length !== 0) {
-    throw new Error("cross-cwd replacement retained a stock-rendering pre-bind PowerShell row");
+  const retainedRows = retainedPreBindRow.render(100).length;
+  if (expectedActive ? retainedRows !== 0 : retainedRows === 0) {
+    throw new Error(`${label} replacement retained ${retainedRows} pre-bind PowerShell rows`);
   }
+  assertPowerShellState(
+    runtime.session,
+    label,
+    "replacement bind",
+    expectedActive,
+    true,
+    targetProject,
+  );
 }
 
 await exerciseLoad("disabled", { defaultEnabled: false });
 await exerciseLoad("enabled", { defaultEnabled: true });
 await exerciseLoad("late", { defaultEnabled: false, enableAfterLoad: true });
-await exerciseCrossCwdReplacement();
+await exerciseCrossCwdReplacement({
+  label: "cross-cwd",
+  targetName: "resume-project",
+  launchActive: false,
+  expectedActive: true,
+  projectTrusted: true,
+});
+await exerciseCrossCwdReplacement({
+  label: "rejected",
+  targetName: "rejected-project",
+  launchActive: true,
+  expectedActive: true,
+  projectTrusted: false,
+});
+await exerciseCrossCwdReplacement({
+  label: "rejected-disabled",
+  targetName: "rejected-disabled-project",
+  launchActive: false,
+  expectedActive: false,
+  projectTrusted: false,
+});
 JS
 )
   status=$?
   [ "$status" -eq 0 ] || fail "Pi optional PowerShell wrapper failed: $out"
   [ -z "$out" ] || fail "Pi optional PowerShell wrapper printed output: $out"
-  pass "Pi's native PowerShell preserves active state and Calm rendering across disabled, enabled, late turn activation, real cross-cwd replacement, and reload boundaries"
+  pass "Pi's native PowerShell preserves active state and Calm rendering across disabled, enabled, late activation, trusted and rejected-trust replacements, and reload boundaries"
 }
 
 test_calm_activation_collision_and_regression_bound() {
@@ -929,6 +981,8 @@ if (preToggleRenderedBefore.length === 0) {
 }
 
 const ctx = {
+  cwd: process.cwd(),
+  isProjectTrusted: () => true,
   ui: {
     getEditorText: () => "",
     getToolsExpanded: () => false,
@@ -946,7 +1000,11 @@ console.error = (...args) => diagnostics.push(args.join(" "));
 await calmCommand.handler("", ctx);
 await handlers.get("session_start")(
   { type: "session_start", reason: "new" },
-  { ...ctx, cwd: process.cwd() },
+  ctx,
+);
+await handlers.get("resources_discover")(
+  { type: "resources_discover", cwd: process.cwd(), reason: "startup" },
+  ctx,
 );
 console.error = originalConsoleError;
 
@@ -996,17 +1054,26 @@ const sawBashDiagnostic = diagnostics.some((line) => line.includes("bash"));
 if (!sawBashDiagnostic) {
   throw new Error(`expected a console diagnostic naming the skipped built-in too; saw: ${JSON.stringify(diagnostics)}`);
 }
+const bashLosses = diagnostics.filter(
+  (line) =>
+    line.includes('built-in "bash" tool') &&
+    line.includes("foreign-bash-extension.ts") &&
+    line.includes("also claimed"),
+);
+if (bashLosses.length !== 1) {
+  throw new Error(`expected one bash owner diagnostic; saw: ${JSON.stringify(diagnostics)}`);
+}
 if (supportsPowerShell) {
   const sawPowerShellSkip = diagnostics.some(
     (line) => line.includes("powershell") && line.includes("skipped claiming"),
   );
-  const sawPowerShellLoss = diagnostics.some(
+  const powerShellLosses = diagnostics.filter(
     (line) =>
-      line.includes("powershell") &&
-      line.includes(foreignPath) &&
+      line.includes('built-in "powershell" tool') &&
+      line.includes("foreign-bash-extension.ts") &&
       line.includes("also claimed"),
   );
-  if (!sawPowerShellSkip || !sawPowerShellLoss) {
+  if (!sawPowerShellSkip || powerShellLosses.length !== 1) {
     throw new Error(`expected PowerShell collision and owner diagnostics; saw: ${JSON.stringify(diagnostics)}`);
   }
 }

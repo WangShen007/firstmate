@@ -43,7 +43,7 @@ The first time Calm turns on in a session that started off, it claims every buil
 Tool-call rows already on screen before that first toggle do not retroactively collapse; later rows for the names Calm claimed use Calm presentation.
 When a session starts with Calm already on, Calm registers the seven always-available overrides synchronously and wraps active optional native PowerShell before initial rows render.
 Once extensions bind, Calm keeps the optional wrapper registered even while PowerShell is inactive, so later native activation uses Calm presentation without changing the active tool selection.
-On reload, Calm carries the actual pre-reload PowerShell selection across Pi's earlier registry rebuild; before a session replacement, it resolves the target session's configured selection so restored rows capture the wrapper at Pi's pre-bind render boundary.
+On reload, Calm carries the actual pre-reload PowerShell selection across Pi's earlier registry rebuild; before a session replacement, it resolves the target session's trust-matched configured selection so restored rows capture the wrapper at Pi's pre-bind render boundary.
 Pi provides no ownership check early enough for that load-time path, and the first registrant wins the complete tool definition.
 If the other extension wins, a session-start console diagnostic names the tool and winning extension; if Calm wins, Pi does not expose the losing registration, so the other extension's override is unavailable and cannot be named.
 

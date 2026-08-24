@@ -95,12 +95,17 @@ type InitialToolArgs = {
   excludeTools?: string[];
   noTools?: boolean;
   noBuiltinTools?: boolean;
+  projectTrustOverride?: boolean;
 };
 
 type PiPowerShellFeatures = {
   createPowerShellToolDefinition?: DefinitionFactory<any, any, any>;
   getAgentDir?: () => string;
+  hasTrustRequiringProjectResources?: (cwd: string) => boolean;
   parseArgs?: (args: string[]) => InitialToolArgs;
+  ProjectTrustStore?: new (agentDir: string) => {
+    get: (cwd: string) => boolean | null;
+  };
   SessionManager?: {
     open: (path: string) => { getCwd: () => string };
   };
@@ -108,7 +113,11 @@ type PiPowerShellFeatures = {
     create: (
       cwd: string,
       agentDir?: string,
-    ) => { getDefaultTools?: () => string[] | undefined };
+      options?: { projectTrusted?: boolean },
+    ) => {
+      getDefaultProjectTrust?: () => "ask" | "always" | "never";
+      getDefaultTools?: () => string[] | undefined;
+    };
   };
 };
 
@@ -375,26 +384,53 @@ export default function (pi: ExtensionAPI) {
   const powerShellLoadKey = `${extensionRealFile}\0${fmHome}`;
   const powerShellNeedsPreBindWrapper = powerShellLoadState.get(powerShellLoadKey);
   powerShellLoadState.delete(powerShellLoadKey);
+  const powerShellProjectTrustStateSymbol = Symbol.for(
+    "firstmate.fm-calm.powershell-project-trust-state",
+  );
+  const powerShellProjectTrustState = (() => {
+    if (!optionalPowerShellWrapper) return new Map<string, boolean>();
+    const symbols = globalThis as typeof globalThis & { [key: symbol]: unknown };
+    const existing = symbols[powerShellProjectTrustStateSymbol];
+    if (existing instanceof Map) return existing as Map<string, boolean>;
+    const created = new Map<string, boolean>();
+    symbols[powerShellProjectTrustStateSymbol] = created;
+    return created;
+  })();
+  let initialToolArgs: InitialToolArgs | undefined;
+  try {
+    initialToolArgs = powerShellFeatures.parseArgs?.(process.argv.slice(2));
+  } catch {
+    initialToolArgs = undefined;
+  }
+  let powerShellAgentDir: string | undefined;
+  try {
+    powerShellAgentDir = powerShellFeatures.getAgentDir?.();
+  } catch {
+    powerShellAgentDir = undefined;
+  }
+  const powerShellProjectTrustKey = (cwd: string): string =>
+    `${powerShellAgentDir ?? ""}\0${cwd}`;
   const calmActiveAtLoad = loadCalmPreference();
   if (optionalPowerShellWrapper && powerShellNeedsPreBindWrapper && calmActiveAtLoad) {
     wrappedBuiltIns.push(optionalPowerShellWrapper);
   }
 
-  const powerShellConfiguredFor = (cwd: string): boolean => {
-    let args: InitialToolArgs | undefined;
-    try {
-      args = powerShellFeatures.parseArgs?.(process.argv.slice(2));
-    } catch {
-      args = undefined;
-    }
-    if (args?.excludeTools?.includes("powershell")) return false;
-    if (args?.tools) return args.tools.includes("powershell");
-    if (args?.noTools || args?.noBuiltinTools) return false;
-    if (!powerShellFeatures.SettingsManager || !powerShellFeatures.getAgentDir) return false;
+  const powerShellConfiguredFor = (
+    cwd: string,
+    projectTrusted?: boolean,
+  ): boolean => {
+    if (initialToolArgs?.excludeTools?.includes("powershell")) return false;
+    if (initialToolArgs?.tools) return initialToolArgs.tools.includes("powershell");
+    if (initialToolArgs?.noTools || initialToolArgs?.noBuiltinTools) return false;
+    if (!powerShellFeatures.SettingsManager || !powerShellAgentDir) return false;
 
     try {
       return (
-        powerShellFeatures.SettingsManager.create(cwd, powerShellFeatures.getAgentDir())
+        powerShellFeatures.SettingsManager.create(
+          cwd,
+          powerShellAgentDir,
+          projectTrusted === undefined ? undefined : { projectTrusted },
+        )
           .getDefaultTools?.()
           ?.includes("powershell") ?? false
       );
@@ -404,6 +440,50 @@ export default function (pi: ExtensionAPI) {
         `Firstmate Calm: native PowerShell activation check unavailable, leaving its pre-bind wrapper disabled. ${reason}`,
       );
       return false;
+    }
+  };
+
+  const projectTrustFor = (cwd: string): boolean | undefined => {
+    const cached = powerShellProjectTrustState.get(powerShellProjectTrustKey(cwd));
+    if (cached !== undefined) return cached;
+    if (initialToolArgs?.projectTrustOverride !== undefined) {
+      return initialToolArgs.projectTrustOverride;
+    }
+    if (
+      powerShellFeatures.hasTrustRequiringProjectResources &&
+      !powerShellFeatures.hasTrustRequiringProjectResources(cwd)
+    ) {
+      return true;
+    }
+    if (!powerShellAgentDir) return undefined;
+
+    try {
+      const ProjectTrustStore = powerShellFeatures.ProjectTrustStore;
+      if (ProjectTrustStore) {
+        const stored = new ProjectTrustStore(powerShellAgentDir).get(cwd);
+        if (stored !== null) return stored;
+      }
+      const defaultTrust = powerShellFeatures.SettingsManager
+        ?.create(cwd, powerShellAgentDir, { projectTrusted: false })
+        .getDefaultProjectTrust?.();
+      if (defaultTrust === "always") return true;
+      if (defaultTrust === "never") return false;
+      return undefined;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(
+        `Firstmate Calm: target project trust check unavailable, using compatibility settings. ${reason}`,
+      );
+      return undefined;
+    }
+  };
+
+  const contextProjectTrust = (ctx: object): boolean | undefined => {
+    const trustContext = ctx as { isProjectTrusted?: () => boolean };
+    try {
+      return trustContext.isProjectTrusted?.();
+    } catch {
+      return undefined;
     }
   };
 
@@ -532,6 +612,13 @@ export default function (pi: ExtensionAPI) {
     calmToolRowRepaints.clear();
     exportRendering = false;
     setCalmPresentation(loadCalmPreference());
+    const projectTrusted = contextProjectTrust(ctx);
+    if (optionalPowerShellWrapper && projectTrusted !== undefined) {
+      powerShellProjectTrustState.set(
+        powerShellProjectTrustKey(ctx.cwd),
+        projectTrusted,
+      );
+    }
     registerPowerShellIfAvailable();
     reportBuiltInLosses();
     setCalmStockExportRendering(false);
@@ -580,7 +667,6 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("resources_discover", () => {
     registerPowerShellIfAvailable();
-    reportBuiltInLosses();
   });
 
   pi.on("agent_start", (_event, ctx) => {
@@ -625,9 +711,13 @@ export default function (pi: ExtensionAPI) {
           }
         }
         if (targetCwd) {
+          const projectTrusted =
+            targetCwd === ctx.cwd
+              ? contextProjectTrust(ctx)
+              : projectTrustFor(targetCwd);
           powerShellLoadState.set(
             powerShellLoadKey,
-            powerShellConfiguredFor(targetCwd),
+            powerShellConfiguredFor(targetCwd, projectTrusted),
           );
         }
       }

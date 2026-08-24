@@ -509,13 +509,13 @@ The live follow-up assertions now wait for Pi's terminal transcript to catch up 
 Pi 0.84.3 writes the completed turn to its JSONL session before the TUI repaint finishes; waiting for both visible result markers prevents a false duplicate-answer failure without changing the semantic or persistence assertions.
 
 The adaptation was validated with a temporary Pi 0.84.3 installation and the global Pi 0.82.1 installation.
-The PowerShell path was exercised through Pi 0.84.3's real `AgentSession` load and reload boundaries, late activation after Calm's pre-tool lifecycle, and `AgentSessionRuntime.switchSession` cross-cwd pre-bind rendering under isolated settings and a `process.platform="win32"` capability fixture; no Windows host was available in this environment.
+The PowerShell path was exercised through Pi 0.84.3's real `AgentSession` load and reload boundaries, late activation after Calm's pre-tool lifecycle, and `AgentSessionRuntime.switchSession` cross-cwd pre-bind rendering for trusted and explicitly rejected project settings under isolated settings and a `process.platform="win32"` capability fixture; no Windows host was available in this environment.
 
 ```text
 $ PATH=/tmp/fm-pi-0843-bin:$PATH \
   FM_PI_PACKAGE_DIR=/tmp/fm-pi-0843.Iebp8b/node_modules/@earendil-works/pi-coding-agent \
   tests/fm-calm-pi-extension.test.sh
-ok - Pi's native PowerShell preserves active state and Calm rendering across disabled, enabled, late turn activation, real cross-cwd replacement, and reload boundaries
+ok - Pi's native PowerShell preserves active state and Calm rendering across disabled, enabled, late activation, trusted and rejected-trust replacements, and reload boundaries
 ok - Pi operational follow-up E2E processes exact user-role notifications once while Calm hides current and adjacent rows, Calm off and absent render them, and restart preserves semantics
 ok - Pi calm native E2E replaces the stock working row with a moving, resize-clamped working ship that freezes and resumes across two working periods in one Pi session, clears on abort, keeps captain turns visible, hides exact operational user rows without changing persistence, restores stock rendering Calm-off, survives restart, and preserves export plus Ctrl+O behavior
 exit 0
