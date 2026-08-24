@@ -1,6 +1,6 @@
 // Firstmate's home-persistent Pi transcript presentation toggle.
 //
-// Verified against Pi 0.81.1 and 0.82.0, which expose built-in ToolDefinitions, per-slot
+// Verified against Pi 0.81.1, 0.82.0, and 0.84.3, which expose built-in ToolDefinitions, per-slot
 // renderers, renderShell: "self", session_start replacement reasons, agent_start and
 // agent_settled, ExtensionUIContext.setToolsExpanded(), setWorkingVisible(), setWidget()
 // with a disposable component factory, and setHiddenThinkingLabel().
@@ -36,6 +36,7 @@ import type {
   ToolInfo,
   ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
+import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -88,6 +89,74 @@ type StandardShellState = {
   call?: Component;
   result?: Component;
 };
+
+type PowerShellRegistryRefreshOptions = {
+  activeToolNames?: string[];
+  includeAllExtensionTools?: boolean;
+};
+
+type PowerShellRegistrySession = {
+  getActiveToolNames(): string[];
+  getToolDefinition(name: string): ToolDefinition<any, any, any> | undefined;
+  setActiveToolsByName(toolNames: string[]): void;
+};
+
+type PowerShellRegistryPrototype = {
+  _refreshToolRegistry(
+    this: PowerShellRegistrySession,
+    options?: PowerShellRegistryRefreshOptions,
+  ): void;
+};
+
+type PiPowerShellFeatures = {
+  createPowerShellToolDefinition?: DefinitionFactory<any, any, any>;
+  AgentSession?: {
+    prototype?: Partial<PowerShellRegistryPrototype>;
+  };
+};
+
+const CALM_POWERSHELL_WRAPPER = Symbol.for(
+  "firstmate:calm-powershell-wrapper:pi-0.84.3",
+);
+const CALM_POWERSHELL_REGISTRY_PATCH = Symbol.for(
+  "firstmate:calm-powershell-registry:pi-0.84.3",
+);
+
+function installPowerShellRegistryAdapter(): boolean {
+  const registry = globalThis as typeof globalThis & {
+    [key: symbol]: WeakSet<object> | undefined;
+  };
+  const AgentSession = (PiCodingAgent as unknown as PiPowerShellFeatures).AgentSession;
+  const prototype = AgentSession?.prototype;
+  if (!prototype) return false;
+  const installed =
+    registry[CALM_POWERSHELL_REGISTRY_PATCH] ?? new WeakSet<object>();
+  if (installed.has(prototype)) return true;
+  const originalRefresh = prototype?._refreshToolRegistry;
+  if (typeof originalRefresh !== "function") return false;
+
+  prototype._refreshToolRegistry = function (
+    options?: PowerShellRegistryRefreshOptions,
+  ): void {
+    const selectedNames = options?.activeToolNames ?? this.getActiveToolNames();
+    originalRefresh.call(this, options);
+    const definition = this.getToolDefinition("powershell") as
+      | (ToolDefinition<any, any, any> & { [CALM_POWERSHELL_WRAPPER]?: boolean })
+      | undefined;
+    if (
+      options?.includeAllExtensionTools &&
+      definition?.[CALM_POWERSHELL_WRAPPER] &&
+      !selectedNames.includes("powershell")
+    ) {
+      this.setActiveToolsByName(
+        this.getActiveToolNames().filter((name) => name !== "powershell"),
+      );
+    }
+  };
+  installed.add(prototype);
+  registry[CALM_POWERSHELL_REGISTRY_PATCH] = installed;
+  return true;
+}
 
 const extensionFile = fileURLToPath(import.meta.url);
 const extensionDir = dirname(extensionFile);
@@ -314,8 +383,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   // Each wrapBuiltIn() call below has its own concrete TParams/TDetails/TState; the
-  // array holding all seven has no single sound instantiation, so it is typed the same
-  // way Pi's own ToolDefinition consumers erase this (any, any, any).
+  // array holding the built-ins has no single sound instantiation, so it is typed the
+  // same way Pi's own ToolDefinition consumers erase this (any, any, any).
   const wrappedBuiltIns: ToolDefinition<any, any, any>[] = [
     wrapBuiltIn(createReadToolDefinition),
     wrapBuiltIn(createBashToolDefinition),
@@ -326,21 +395,83 @@ export default function (pi: ExtensionAPI) {
     wrapBuiltIn(createLsToolDefinition),
   ];
 
+  // Pi 0.84.3 adds the optional native PowerShell tool. Keep this feature-probed and
+  // platform-gated instead of statically importing the new export: older Pi releases
+  // must still load this extension, and non-Windows Pi cannot execute that tool.
+  const optionalPowerShellFactory = (
+    PiCodingAgent as unknown as PiPowerShellFeatures
+  ).createPowerShellToolDefinition;
+  const optionalPowerShellWrapper =
+    process.platform === "win32" &&
+    optionalPowerShellFactory &&
+    installPowerShellRegistryAdapter()
+      ? wrapBuiltIn(optionalPowerShellFactory)
+      : undefined;
+  if (optionalPowerShellWrapper) {
+    Object.defineProperty(optionalPowerShellWrapper, CALM_POWERSHELL_WRAPPER, {
+      value: true,
+    });
+  }
+  const calmActiveAtLoad = loadCalmPreference();
+  setCalmPresentation(calmActiveAtLoad);
+  setCalmStockExportRendering(false);
+  if (optionalPowerShellWrapper && calmActiveAtLoad) {
+    wrappedBuiltIns.push(optionalPowerShellWrapper);
+  }
+
   // True once this extension has handled built-in registration for its lifetime:
-  // either all seven synchronously at load, or only the uncontested subset during
-  // first activation.
+  // either all supported wrappers synchronously at load, or only the uncontested
+  // subset during first activation.
   let builtInsRegistered = false;
+  let powerShellRegistered = false;
 
   // Gate on Calm already being on at load time. This must stay synchronous and
   // unconditional here (see file header): a foreign-claim check is not reachable at
   // this point, while deferral would make restored rows capture the wrong definition.
   // A Calm-off session or reload registers nothing and creates no collision exposure.
-  if (loadCalmPreference()) {
+  if (calmActiveAtLoad) {
     for (const tool of wrappedBuiltIns) pi.registerTool(tool);
     builtInsRegistered = true;
+    powerShellRegistered =
+      optionalPowerShellWrapper !== undefined &&
+      wrappedBuiltIns.includes(optionalPowerShellWrapper);
   }
 
-  // Which of the 7 built-ins are currently owned by a different, non-builtin
+  function registerPowerShellIfAvailable(): void {
+    if (
+      !calmPresentationIsActive() ||
+      !optionalPowerShellWrapper ||
+      powerShellRegistered
+    ) {
+      return;
+    }
+
+    let registered: ToolInfo[];
+    try {
+      registered = pi.getAllTools();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(`Firstmate Calm: native PowerShell registry check unavailable. ${reason}`);
+      return;
+    }
+
+    if (!wrappedBuiltIns.includes(optionalPowerShellWrapper)) {
+      wrappedBuiltIns.push(optionalPowerShellWrapper);
+    }
+
+    const owner = registered.find((info) => info.name === "powershell")?.sourceInfo;
+    if (owner && owner.source !== "builtin") {
+      if (realpathOrSelf(owner.path) === extensionRealFile) {
+        powerShellRegistered = true;
+      }
+      return;
+    }
+
+    pi.registerTool(optionalPowerShellWrapper);
+    powerShellRegistered = true;
+  }
+
+  // Which controlled built-ins are currently owned by a different, non-builtin
   // extension. Only safe to call once every extension has finished loading (see file
   // header); never call this during the factory's own synchronous execution above.
   function contestedBuiltIns(): ToolDefinition<any, any, any>[] {
@@ -363,6 +494,7 @@ export default function (pi: ExtensionAPI) {
   // untouched. Tell the user which built-in Calm could not take over, since Calm's
   // presentation does not apply to it.
   function activateBuiltInsIfNeeded(ui: ExtensionUIContext): void {
+    registerPowerShellIfAvailable();
     if (builtInsRegistered) return;
     const contested = contestedBuiltIns();
     const contestedNames = new Set(contested.map((tool) => tool.name));
@@ -409,10 +541,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", (_event, ctx) => {
-    reportBuiltInLosses();
     calmToolRowRepaints.clear();
     exportRendering = false;
     setCalmPresentation(loadCalmPreference());
+    registerPowerShellIfAvailable();
+    reportBuiltInLosses();
     setCalmStockExportRendering(false);
     publishPresentationState();
     agentRunActive = false;
@@ -455,6 +588,10 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.setStatus("firstmate-calm", undefined);
       }, 0);
     });
+  });
+
+  pi.on("resources_discover", () => {
+    registerPowerShellIfAvailable();
   });
 
   pi.on("agent_start", (_event, ctx) => {
