@@ -399,6 +399,11 @@ test_builtin_gate_load_time() {
     HOME_ON="$fixture/home-on" \
     node --input-type=module) >"$output_file" 2>&1 <<'JS'
 import { pathToFileURL } from "node:url";
+import * as piPackage from "@earendil-works/pi-coding-agent";
+
+const supportsPowerShell =
+  process.platform === "win32" &&
+  typeof piPackage.createPowerShellToolDefinition === "function";
 
 function fakePi() {
   const tools = [];
@@ -441,7 +446,16 @@ const onRun = fakePi();
 const extensionOn = await import(`${pathToFileURL(process.env.EXT).href}?gate-on=${Date.now()}`);
 extensionOn.default(onRun.pi);
 const names = onRun.tools.map((t) => t.name).sort();
-const expected = ["bash", "edit", "find", "grep", "ls", "read", "write"];
+const expected = [
+  "bash",
+  "edit",
+  "find",
+  "grep",
+  "ls",
+  ...(supportsPowerShell ? ["powershell"] : []),
+  "read",
+  "write",
+];
 if (JSON.stringify(names) !== JSON.stringify(expected)) {
   throw new Error(`Calm registered ${JSON.stringify(names)} synchronously at load with config/calm=on, expected ${JSON.stringify(expected)}`);
 }
@@ -450,7 +464,7 @@ JS
   out=$(cat "$output_file")
   [ "$status" -eq 0 ] || fail "Pi calm gate-at-load-time path failed: $out"
   [ -z "$out" ] || fail "Pi calm gate-at-load-time test printed output: $out"
-  pass "Calm registers no wrappers at load while off and only the seven always-available wrappers before Pi exposes active optional tools"
+  pass "Calm registers no wrappers while off and every platform-supported wrapper synchronously while on"
 }
 
 test_optional_powershell_wrapper() {
@@ -1232,6 +1246,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const extPath = fileURLToPath(pathToFileURL(process.env.EXT).href);
 
 const packageRoot = process.env.PI_PACKAGE_DIR;
+const piPackage = await import(pathToFileURL(`${packageRoot}/dist/index.js`).href);
+const supportsPowerShell =
+  process.platform === "win32" &&
+  typeof piPackage.createPowerShellToolDefinition === "function";
 const [{ AssistantMessageComponent }, { CustomEntryComponent }, { ToolExecutionComponent }, { UserMessageComponent }, { InteractiveMode }, { initTheme, theme }, { Text, getKeybindings, setCapabilities }, { createToolHtmlRenderer }] = await Promise.all([
   import(pathToFileURL(`${packageRoot}/dist/modes/interactive/components/assistant-message.js`).href),
   import(pathToFileURL(`${packageRoot}/dist/modes/interactive/components/custom-entry.js`).href),
@@ -1318,7 +1336,16 @@ await calmCommand.handler("", { ui: earlyActivationUi });
 await calmCommand.handler("", { ui: earlyActivationUi });
 
 const names = tools.map((tool) => tool.name);
-const expectedNames = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+const expectedNames = [
+  "read",
+  "bash",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
+  ...(supportsPowerShell ? ["powershell"] : []),
+];
 if (JSON.stringify(names) !== JSON.stringify(expectedNames)) {
   throw new Error(`unexpected wrapped built-ins: ${names.join(",")}`);
 }
@@ -1922,6 +1949,11 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const packageRoot = process.env.PI_PACKAGE_DIR;
+const piPackage = await import(pathToFileURL(`${packageRoot}/dist/index.js`).href);
+const supportsPowerShell =
+  process.platform === "win32" &&
+  typeof piPackage.createPowerShellToolDefinition === "function";
+const expectedWrapperCount = supportsPowerShell ? 8 : 7;
 const [{ AssistantMessageComponent }, { initTheme }, { setCapabilities }] = await Promise.all([
   import(pathToFileURL(`${packageRoot}/dist/modes/interactive/components/assistant-message.js`).href),
   import(pathToFileURL(`${packageRoot}/dist/modes/interactive/theme/theme.js`).href),
@@ -2120,9 +2152,9 @@ for (const persisted of ["on\n", "max\n", "max"]) {
   ui.setHiddenThinkingLabel(undefined);
   requireVisible("midTurn", "MIDTURN_WORKING_NOTE", "scrambled live state");
   calm = await loadCalmExtension();
-  if (calm.registeredTools.length !== 7) {
+  if (calm.registeredTools.length !== expectedWrapperCount) {
     throw new Error(
-      `a session restored from ${JSON.stringify(persisted)} claimed ${calm.registeredTools.length} built-in tools instead of 7 before the active registry was available`,
+      `a session restored from ${JSON.stringify(persisted)} claimed ${calm.registeredTools.length} built-in tools instead of ${expectedWrapperCount} platform-supported wrappers`,
     );
   }
   for (const reason of ["startup", "resume", "new", "fork", "reload"]) {
