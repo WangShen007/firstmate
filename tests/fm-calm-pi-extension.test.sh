@@ -4321,6 +4321,8 @@ JS
   # their retained text is outside this widget's rendering contract and can be
   # wider than a newly resized pane. Assert the two sprite rows directly instead.
   boat_sail_line=$(grep -E '<\||\|>' "$boat_resized_snapshot" | tail -1)
+  [ -n "$boat_sail_line" ] \
+    || fail "the working-ship sail disappeared after resizing to 100 columns"
   [ "${#boat_sail_line}" -le 100 ] \
     || fail "the working-ship sail row was ${#boat_sail_line} cells after resizing to 100 columns"
   boat_column_one=$(awk 'index($0,"\\__/"){print index($0,"\\__/"); exit}' "$boat_resized_snapshot")
