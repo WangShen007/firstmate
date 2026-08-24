@@ -481,19 +481,24 @@ JS
     "$fixture/resume-project/.pi" \
     "$fixture/rejected-project/.pi" \
     "$fixture/rejected-disabled-project/.pi" \
+    "$fixture/session-rejected-project/.pi" \
     "$fixture/home-disabled/config" \
     "$fixture/home-enabled/config" \
+    "$fixture/home-enabled-disabled/config" \
     "$fixture/home-late/config" \
     "$fixture/home-cross-cwd/config" \
     "$fixture/home-rejected/config" \
     "$fixture/home-rejected-disabled/config" \
+    "$fixture/home-session-rejected/config" \
     "$fixture/sessions" \
     "$fixture/agent-disabled" \
     "$fixture/agent-enabled" \
+    "$fixture/agent-enabled-disabled" \
     "$fixture/agent-late" \
     "$fixture/agent-cross-cwd" \
     "$fixture/agent-rejected" \
-    "$fixture/agent-rejected-disabled"
+    "$fixture/agent-rejected-disabled" \
+    "$fixture/agent-session-rejected"
   cp "$EXT" "$fixture/project/.pi/extensions/fm-calm.ts"
   cp "$ASSISTANT_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-assistant-layout.ts"
   cp "$OPERATIONAL_USER_LAYOUT" "$fixture/project/.pi/extensions/lib/fm-calm-operational-user-layout.ts"
@@ -506,19 +511,24 @@ JS
   printf '%s\n' '{"type":"module"}' >"$fixture/project/package.json"
   printf '%s\n' on >"$fixture/home-disabled/config/calm"
   printf '%s\n' on >"$fixture/home-enabled/config/calm"
+  printf '%s\n' on >"$fixture/home-enabled-disabled/config/calm"
   printf '%s\n' on >"$fixture/home-late/config/calm"
   printf '%s\n' on >"$fixture/home-cross-cwd/config/calm"
   printf '%s\n' on >"$fixture/home-rejected/config/calm"
   printf '%s\n' on >"$fixture/home-rejected-disabled/config/calm"
+  printf '%s\n' on >"$fixture/home-session-rejected/config/calm"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-disabled/settings.json"
   printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-enabled/settings.json"
+  printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-enabled-disabled/settings.json"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-late/settings.json"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-cross-cwd/settings.json"
   printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-rejected/settings.json"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/agent-rejected-disabled/settings.json"
+  printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/agent-session-rejected/settings.json"
   printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/resume-project/.pi/settings.json"
   printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/rejected-project/.pi/settings.json"
   printf '%s\n' '{"defaultTools":["read","powershell"]}' >"$fixture/rejected-disabled-project/.pi/settings.json"
+  printf '%s\n' '{"defaultTools":["read"]}' >"$fixture/session-rejected-project/.pi/settings.json"
 
   out=$(cd "$fixture/project" && \
     EXT="$fixture/project/.pi/extensions/fm-calm.ts" \
@@ -597,7 +607,10 @@ function assertPowerShellState(session, label, stage, expectedActive, expectedWr
   }
 }
 
-async function exerciseLoad(label, { defaultEnabled, enableAfterLoad = false }) {
+async function exerciseLoad(
+  label,
+  { defaultEnabled, enableAfterLoad = false, disableBeforeReload = false },
+) {
   const project = launchProject;
   const agentDir = resolve(process.env.FIXTURE, `agent-${label}`);
   process.env.FM_HOME = resolve(process.env.FIXTURE, `home-${label}`);
@@ -636,7 +649,7 @@ async function exerciseLoad(label, { defaultEnabled, enableAfterLoad = false }) 
     modelRuntime,
   });
 
-  assertPowerShellState(session, label, "registry construction", defaultEnabled, false, project);
+  assertPowerShellState(session, label, "registry construction", defaultEnabled, true, project);
   const extensionErrors = [];
   await session.bindExtensions({ onError: (error) => extensionErrors.push(error) });
   if (extensionErrors.length > 0) throw new Error(JSON.stringify(extensionErrors));
@@ -650,7 +663,15 @@ async function exerciseLoad(label, { defaultEnabled, enableAfterLoad = false }) 
   }
   const enabled = defaultEnabled || enableAfterLoad;
   assertPowerShellState(session, label, "late activation", enabled, true, project);
+  if (disableBeforeReload) {
+    session.setActiveToolsByName(
+      session.getActiveToolNames().filter((name) => name !== "powershell"),
+    );
+    assertPowerShellState(session, label, "manual disable", false, true, project);
+  }
+  const reloadActive = enabled && !disableBeforeReload;
   let checkedReloadBoundary = false;
+  let retainedReloadRow;
   await session.reload({
     beforeSessionStart: () => {
       normalizeCalmSource(resourceLoader, label);
@@ -658,15 +679,24 @@ async function exerciseLoad(label, { defaultEnabled, enableAfterLoad = false }) 
         session,
         label,
         "reload registry construction",
-        enabled,
-        enabled,
+        reloadActive,
+        true,
+        project,
+      );
+      retainedReloadRow = createPowerShellRow(
+        label,
+        "reload restored history",
+        session.getToolDefinition("powershell"),
         project,
       );
       checkedReloadBoundary = true;
     },
   });
   if (!checkedReloadBoundary) throw new Error(`${label} reload skipped its pre-session boundary`);
-  assertPowerShellState(session, label, "reload", enabled, true, project);
+  if (!retainedReloadRow || retainedReloadRow.render(100).length !== 0) {
+    throw new Error(`${label} reload retained a stock PowerShell history row`);
+  }
+  assertPowerShellState(session, label, "reload", reloadActive, true, project);
 }
 
 async function exerciseCrossCwdReplacement({
@@ -675,6 +705,7 @@ async function exerciseCrossCwdReplacement({
   launchActive,
   expectedActive,
   projectTrusted,
+  sessionOnlyTrust = false,
 }) {
   const targetProject = resolve(process.env.FIXTURE, targetName);
   const agentDir = resolve(process.env.FIXTURE, `agent-${label}`);
@@ -682,7 +713,7 @@ async function exerciseCrossCwdReplacement({
   process.env.FM_HOME = resolve(process.env.FIXTURE, `home-${label}`);
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const trustStore = new piPackage.ProjectTrustStore(agentDir);
-  trustStore.set(targetProject, projectTrusted);
+  if (!sessionOnlyTrust) trustStore.set(targetProject, projectTrusted);
   writeFileSync(
     targetFile,
     `${JSON.stringify({
@@ -698,10 +729,19 @@ async function exerciseCrossCwdReplacement({
     modelsPath: null,
     refreshOnCreate: false,
   });
-  const createRuntime = async ({ cwd, agentDir: runtimeAgentDir, sessionManager, sessionStartEvent }) => {
+  const createRuntime = async ({
+    cwd,
+    agentDir: runtimeAgentDir,
+    sessionManager,
+    sessionStartEvent,
+    projectTrustContext,
+  }) => {
     const storedTrust = new piPackage.ProjectTrustStore(runtimeAgentDir).get(cwd);
+    const resolvedTrust = projectTrustContext
+      ? await projectTrustContext.ui.confirm("Trust this project?", "")
+      : storedTrust ?? true;
     const settingsManager = piPackage.SettingsManager.create(cwd, runtimeAgentDir, {
-      projectTrusted: storedTrust ?? true,
+      projectTrusted: resolvedTrust,
     });
     const resourceLoader = new piPackage.DefaultResourceLoader({
       cwd,
@@ -758,7 +798,7 @@ async function exerciseCrossCwdReplacement({
     const source = replacement
       .getAllTools()
       .find((tool) => tool.name === "powershell")?.sourceInfo.source;
-    if ((source !== "builtin") !== expectedActive) {
+    if (source === "builtin") {
       throw new Error(`${label} PowerShell had unexpected ${source} ownership at the replacement pre-bind render boundary`);
     }
     retainedPreBindRow = createPowerShellRow(
@@ -769,14 +809,40 @@ async function exerciseCrossCwdReplacement({
     );
     await replacement.bindExtensions({});
   });
-  await runtime.switchSession(targetFile);
+  await runtime.switchSession(
+    targetFile,
+    sessionOnlyTrust
+      ? {
+          projectTrustContextFactory: (cwd) => ({
+            cwd,
+            mode: "interactive",
+            hasUI: true,
+            ui: {
+              async confirm() {
+                return false;
+              },
+              async input() {
+                return undefined;
+              },
+              notify() {},
+              async select() {
+                return undefined;
+              },
+            },
+          }),
+        }
+      : undefined,
+  );
   if (!retainedPreBindRow) throw new Error(`${label} replacement did not construct its pre-bind row`);
+  if (sessionOnlyTrust && new piPackage.ProjectTrustStore(agentDir).get(targetProject) !== null) {
+    throw new Error(`${label} persisted its session-only trust rejection`);
+  }
   const replacementActive = runtime.session.getActiveToolNames().includes("powershell");
   if (replacementActive !== expectedActive) {
     throw new Error(`${label} replacement ${replacementActive ? "enabled" : "disabled"} PowerShell unexpectedly`);
   }
   const retainedRows = retainedPreBindRow.render(100).length;
-  if (expectedActive ? retainedRows !== 0 : retainedRows === 0) {
+  if (retainedRows !== 0) {
     throw new Error(`${label} replacement retained ${retainedRows} pre-bind PowerShell rows`);
   }
   assertPowerShellState(
@@ -791,6 +857,10 @@ async function exerciseCrossCwdReplacement({
 
 await exerciseLoad("disabled", { defaultEnabled: false });
 await exerciseLoad("enabled", { defaultEnabled: true });
+await exerciseLoad("enabled-disabled", {
+  defaultEnabled: true,
+  disableBeforeReload: true,
+});
 await exerciseLoad("late", { defaultEnabled: false, enableAfterLoad: true });
 await exerciseCrossCwdReplacement({
   label: "cross-cwd",
@@ -813,12 +883,20 @@ await exerciseCrossCwdReplacement({
   expectedActive: false,
   projectTrusted: false,
 });
+await exerciseCrossCwdReplacement({
+  label: "session-rejected",
+  targetName: "session-rejected-project",
+  launchActive: true,
+  expectedActive: true,
+  projectTrusted: false,
+  sessionOnlyTrust: true,
+});
 JS
 )
   status=$?
   [ "$status" -eq 0 ] || fail "Pi optional PowerShell wrapper failed: $out"
   [ -z "$out" ] || fail "Pi optional PowerShell wrapper printed output: $out"
-  pass "Pi's native PowerShell preserves active state and Calm rendering across disabled, enabled, late activation, trusted and rejected-trust replacements, and reload boundaries"
+  pass "Pi's native PowerShell preserves active state and Calm rendering across disabled history reloads, enabled and late activation, and persisted or session-only trust replacements"
 }
 
 test_calm_activation_collision_and_regression_bound() {

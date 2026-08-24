@@ -15,8 +15,8 @@ Changing persisted context to remove hidden content, filtering provider context,
 [`calm.md`](calm.md#pi-compatibility) owns the current Pi compatibility contract.
 Pi 0.81.1 was installed when Calm was first built, Pi 0.82.0 was the later reverification target, and Pi 0.84.3 is the current adaptation verification target.
 The inspected Pi CHANGELOG shows no breaking change to Calm's patched presentation seams, so all three versions remain verification evidence rather than compatibility bounds.
-The exported classes used by the adapters (`AssistantMessageComponent` and `InteractiveMode`) are undocumented internals with no stated version guarantee.
-`tests/fm-calm-pi-extension.test.sh` records the installed Pi version as evidence without gating on it, covers both newer synthetic versions and an unavailable adapter seam, and feature-probes Pi's optional PowerShell export through executable session lifecycle boundaries.
+The exported classes used by the adapters (`AssistantMessageComponent`, `InteractiveMode`, and the PowerShell-capable `AgentSession`) include undocumented internals with no stated version guarantee.
+`tests/fm-calm-pi-extension.test.sh` records the installed Pi version as evidence without gating on it, covers both newer synthetic versions and an unavailable adapter seam, and feature-probes Pi's optional PowerShell export and registry rebuild through executable session lifecycle boundaries.
 
 ### Built-in tool override constraints
 
@@ -28,6 +28,8 @@ The losing definition's execution and render functions are both discarded, so un
 Pi's `getAllTools()` exposes tool metadata and source identity but not the executable or rendering functions needed to wrap another extension's full definition.
 It is also usable for reliable collision detection only after extension binding, which makes it suitable for the first same-session `/calm` activation but not for synchronous extension loading.
 Deferring registration to `session_start` is not an equivalent path: Pi constructs restored tool rows from an earlier tool-registry snapshot during reload, new-session, fork, and session switching, so those rows retain the definition captured before `session_start`.
+Pi 0.84.3 also activates every synchronously registered extension tool after computing the trust-resolved native selection, so Calm feature-probes that registry rebuild and removes only the automatic PowerShell addition caused by its marked presentation wrapper.
+Explicitly selected or later activated PowerShell remains active, while the registered definition is available for restored rows regardless of current selection.
 `tests/fm-calm-pi-extension.test.sh` covers the resulting split contract: no load-time claims while Calm is off, synchronous claims while it is already on, collision-checked first activation with a warning, preservation of a contested tool's execution, and the non-retroactive bound for rows rendered before first activation.
 
 ## Pi 0.81.1 end-to-end reproduction
@@ -226,7 +228,7 @@ The test fixture enumerates every class below through the centralized policy, an
 | `unknown` | Future or unclassified transcript component | Policy-hidden, but no generic renderer exists; never claimed as covered. |
 
 The installed extension API has no supported global transcript filter, user-message renderer, assistant-message renderer, chat-container API, or generic custom-tool wrapper.
-Pi 0.81.1 through 0.84.3 export `AssistantMessageComponent` and `InteractiveMode`, so Calm uses separate idempotent, API-probed adapters for assistant thinking layout and the complete operational-user transcript row while leaving all message data and non-Calm rendering unchanged; see the [compatibility contract](calm.md#pi-compatibility) for how a future Pi lacking one of those exports is handled.
+Pi 0.81.1 through 0.84.3 export `AssistantMessageComponent` and `InteractiveMode`, so Calm uses separate idempotent, API-probed adapters for assistant thinking layout and the complete operational-user transcript row while leaving all message data and non-Calm rendering unchanged; Pi 0.84.3's optional Windows PowerShell support additionally probes its exported `AgentSession` registry rebuild before registering that wrapper synchronously.
 General component replacement, ANSI cursor erasure, provider-context mutation, and installed-file patching remain rejected as unsupported or preservation-breaking workarounds.
 
 ## Cross-harness verification record
@@ -504,18 +506,18 @@ FM_TEST_SUMMARY_FAMILY family=pure-contract-unit count=30 duration_ms=277700 fai
 ## 2026-08-25 Pi 0.84.3 adaptation verification
 
 Pi 0.84.3 keeps both API-probed presentation seams and the existing deterministic Calm guarantees.
-It also exports an optional native `powershell` built-in on the supported Windows platform; Calm now feature-probes that export, preserves the native active selection across reload and replacement registry rebuilds, and keeps the wrapper ready for later activation without affecting older Pi releases or non-Windows installs.
+It also exports an optional native `powershell` built-in on the supported Windows platform; Calm now feature-probes that export and its registry rebuild, synchronously registers the presentation wrapper, preserves Pi's actual trust-resolved active selection across reload and replacement, and keeps the wrapper ready for later activation without affecting older Pi releases or non-Windows installs.
 The live follow-up assertions now wait for Pi's terminal transcript to catch up with the persisted session marker.
 Pi 0.84.3 writes the completed turn to its JSONL session before the TUI repaint finishes; waiting for both visible result markers prevents a false duplicate-answer failure without changing the semantic or persistence assertions.
 
 The adaptation was validated with a temporary Pi 0.84.3 installation and the global Pi 0.82.1 installation.
-The PowerShell path was exercised through Pi 0.84.3's real `AgentSession` load and reload boundaries, late activation after Calm's pre-tool lifecycle, and `AgentSessionRuntime.switchSession` cross-cwd pre-bind rendering for trusted and explicitly rejected project settings under isolated settings and a `process.platform="win32"` capability fixture; no Windows host was available in this environment.
+The PowerShell path was exercised through Pi 0.84.3's real `AgentSession` load and reload boundaries, an enabled-to-disabled historical-row reload, late activation after Calm's pre-tool lifecycle, and `AgentSessionRuntime.switchSession` cross-cwd pre-bind rendering for trusted, persisted-rejected, and session-only-rejected project settings under isolated settings and a `process.platform="win32"` capability fixture; no Windows host was available in this environment.
 
 ```text
 $ PATH=/tmp/fm-pi-0843-bin:$PATH \
   FM_PI_PACKAGE_DIR=/tmp/fm-pi-0843.Iebp8b/node_modules/@earendil-works/pi-coding-agent \
   tests/fm-calm-pi-extension.test.sh
-ok - Pi's native PowerShell preserves active state and Calm rendering across disabled, enabled, late activation, trusted and rejected-trust replacements, and reload boundaries
+ok - Pi's native PowerShell preserves active state and Calm rendering across disabled history reloads, enabled and late activation, and persisted or session-only trust replacements
 ok - Pi operational follow-up E2E processes exact user-role notifications once while Calm hides current and adjacent rows, Calm off and absent render them, and restart preserves semantics
 ok - Pi calm native E2E replaces the stock working row with a moving, resize-clamped working ship that freezes and resumes across two working periods in one Pi session, clears on abort, keeps captain turns visible, hides exact operational user rows without changing persistence, restores stock rendering Calm-off, survives restart, and preserves export plus Ctrl+O behavior
 exit 0
